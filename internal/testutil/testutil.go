@@ -573,6 +573,19 @@ func (t *S3Tester) ListParts(ctx context.Context, bucket, object, uploadID strin
 	return t.client.ListParts(ctx, input)
 }
 
+// GetPart reads a part of a multipart upload, asking for its checksum.
+func (t *S3Tester) GetPart(ctx context.Context, bucket, object, uploadID string, partNumber int32, rnge *s3.ObjectRangeRequest) (*service.GetPartOutput, error) {
+	input := &service.GetPartInput{
+		Bucket:       aws.String(bucket),
+		Key:          aws.String(object),
+		UploadId:     aws.String(uploadID),
+		PartNumber:   aws.Int32(partNumber),
+		Range:        rangeHeader(rnge),
+		ChecksumMode: types.ChecksumModeEnabled,
+	}
+	return t.client.GetPart(ctx, input)
+}
+
 // CompleteMultipartUpload is a convenience wrapper around the AWS SDK's
 // CompleteMultipartUpload API.
 func (t *S3Tester) CompleteMultipartUpload(ctx context.Context, bucket, object, uploadID string, parts []types.CompletedPart) (*service.CompleteMultipartUploadOutput, error) {
@@ -706,6 +719,73 @@ func (t *S3Tester) GetObjectLegalHold(ctx context.Context, bucket, object string
 	return resp.LegalHold.Status, nil
 }
 
+// PutBucketTagging is a convenience wrapper around the AWS SDK's
+// PutBucketTagging API.
+func (t *S3Tester) PutBucketTagging(ctx context.Context, bucket string, tags []types.Tag) error {
+	_, err := t.client.PutBucketTagging(ctx, &service.PutBucketTaggingInput{
+		Bucket:  aws.String(bucket),
+		Tagging: &types.Tagging{TagSet: tags},
+	})
+	return err
+}
+
+// GetBucketTagging is a convenience wrapper around the AWS SDK's
+// GetBucketTagging API.
+func (t *S3Tester) GetBucketTagging(ctx context.Context, bucket string) ([]types.Tag, error) {
+	resp, err := t.client.GetBucketTagging(ctx, &service.GetBucketTaggingInput{
+		Bucket: aws.String(bucket),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp.TagSet, nil
+}
+
+// DeleteBucketTagging is a convenience wrapper around the AWS SDK's
+// DeleteBucketTagging API.
+func (t *S3Tester) DeleteBucketTagging(ctx context.Context, bucket string) error {
+	_, err := t.client.DeleteBucketTagging(ctx, &service.DeleteBucketTaggingInput{
+		Bucket: aws.String(bucket),
+	})
+	return err
+}
+
+// PutObjectTagging is a convenience wrapper around the AWS SDK's
+// PutObjectTagging API. It returns the version ID the response reports.
+func (t *S3Tester) PutObjectTagging(ctx context.Context, bucket, object string, versionID *string, tags []types.Tag) (*string, error) {
+	resp, err := t.client.PutObjectTagging(ctx, &service.PutObjectTaggingInput{
+		Bucket:    aws.String(bucket),
+		Key:       aws.String(object),
+		VersionId: versionID,
+		Tagging:   &types.Tagging{TagSet: tags},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp.VersionId, nil
+}
+
+// GetObjectTagging is a convenience wrapper around the AWS SDK's
+// GetObjectTagging API.
+func (t *S3Tester) GetObjectTagging(ctx context.Context, bucket, object string, versionID *string) (*service.GetObjectTaggingOutput, error) {
+	return t.client.GetObjectTagging(ctx, &service.GetObjectTaggingInput{
+		Bucket:    aws.String(bucket),
+		Key:       aws.String(object),
+		VersionId: versionID,
+	})
+}
+
+// DeleteObjectTagging is a convenience wrapper around the AWS SDK's
+// DeleteObjectTagging API.
+func (t *S3Tester) DeleteObjectTagging(ctx context.Context, bucket, object string, versionID *string) error {
+	_, err := t.client.DeleteObjectTagging(ctx, &service.DeleteObjectTaggingInput{
+		Bucket:    aws.String(bucket),
+		Key:       aws.String(object),
+		VersionId: versionID,
+	})
+	return err
+}
+
 // PutBucketVersioning sets the versioning status of a bucket.
 func (t *S3Tester) PutBucketVersioning(ctx context.Context, bucket string, status types.BucketVersioningStatus) error {
 	_, err := t.client.PutBucketVersioning(ctx, &service.PutBucketVersioningInput{
@@ -800,6 +880,7 @@ func (t *S3Tester) ListObjectVersionsPage(ctx context.Context, bucket string, in
 type testerCfg struct {
 	backend     s3.Backend
 	sdk         sia.SDK
+	logger      *zap.Logger
 	keyPairs    []keyPair
 	serviceOpts []func(*service.Options)
 	tls         bool
@@ -849,6 +930,14 @@ func WithSDK(sdk sia.SDK) TesterOption {
 	}
 }
 
+// WithLogger sets the logger used by NewBackend. It has no effect when an
+// explicit backend is passed via WithBackend.
+func WithLogger(log *zap.Logger) TesterOption {
+	return func(cfg *testerCfg) {
+		cfg.logger = log
+	}
+}
+
 // WithTLS configures the tester to use TLS.
 func WithTLS() TesterOption {
 	return func(cfg *testerCfg) {
@@ -882,7 +971,10 @@ func NewBackend(t testing.TB, opts ...TesterOption) (*Sia, *sqlite.Store) {
 		t.Fatal("WithBackend cannot be combined with NewBackend")
 	}
 
-	log := zaptest.NewLogger(t)
+	log := cfg.logger
+	if log == nil {
+		log = zaptest.NewLogger(t)
+	}
 	dir := t.TempDir()
 
 	store, err := sqlite.OpenDatabase(filepath.Join(dir, "s3d.sqlite"), log)
@@ -926,10 +1018,10 @@ func newSiaBackend(t testing.TB, dir string, store sia.Store, sdk sia.SDK, log *
 	// ensure the test users and access keys exist in the store
 	defaultKeyPair := keyPair{owner: Owner, accessKeyID: AccessKeyID, secretKey: SecretAccessKey}
 	for _, kp := range append([]keyPair{defaultKeyPair}, keyPairs...) {
-		if err := store.CreateUser(kp.owner); err != nil && !errors.Is(err, sia.ErrUserAlreadyExists) {
+		if err := store.CreateUser(kp.owner); err != nil && !errors.Is(err, s3.ErrUserAlreadyExists) {
 			t.Fatal(err)
 		}
-		if err := store.CreateAccessKey(kp.owner, kp.accessKeyID, kp.secretKey); err != nil && !errors.Is(err, sia.ErrAccessKeyAlreadyExists) {
+		if err := store.CreateAccessKey(kp.owner, kp.accessKeyID, kp.secretKey); err != nil && !errors.Is(err, s3.ErrAccessKeyAlreadyExists) {
 			t.Fatal(err)
 		}
 	}

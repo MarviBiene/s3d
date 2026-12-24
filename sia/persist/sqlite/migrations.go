@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"fmt"
+	"strings"
 
 	"go.sia.tech/core/types"
 	"go.uber.org/zap"
@@ -547,6 +548,110 @@ CREATE TABLE bucket_lifecycle_configurations (
 INSERT INTO bucket_lifecycle_configurations (bucket_id, configuration)
     SELECT bucket_id, configuration FROM bucket_lifecycle_configurations_backup;
 DROP TABLE bucket_lifecycle_configurations_backup;`)
+		return err
+	},
+	func(tx *txn, _ *zap.Logger) error {
+		_, err := tx.Exec(`CREATE TABLE bucket_tags (
+    bucket_id INTEGER NOT NULL,
+    position INTEGER NOT NULL, -- keeps the order the client gave
+    tag_key TEXT NOT NULL,
+    tag_value TEXT NOT NULL,
+    FOREIGN KEY (bucket_id) REFERENCES buckets(id) ON DELETE CASCADE,
+    PRIMARY KEY (bucket_id, tag_key)
+) WITHOUT ROWID;
+
+CREATE TABLE object_tags (
+    bucket_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    version_id TEXT NOT NULL,
+    position INTEGER NOT NULL, -- keeps the order the client gave
+    tag_key TEXT NOT NULL,
+    tag_value TEXT NOT NULL,
+    FOREIGN KEY (bucket_id, name, version_id) REFERENCES objects(bucket_id, name, version_id) ON DELETE CASCADE,
+    PRIMARY KEY (bucket_id, name, version_id, tag_key)
+) WITHOUT ROWID;`)
+		return err
+	},
+	func(tx *txn, _ *zap.Logger) error {
+		_, err := tx.Exec(`ALTER TABLE snapshots ADD COLUMN scheduled INTEGER NOT NULL DEFAULT FALSE CHECK (scheduled IN (FALSE, TRUE));
+ALTER TABLE global_settings ADD COLUMN snapshot_schedule TEXT NOT NULL DEFAULT '';
+ALTER TABLE global_settings ADD COLUMN snapshot_schedule_since INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE global_settings ADD COLUMN snapshot_keep_daily INTEGER NOT NULL DEFAULT 0 CHECK (snapshot_keep_daily = 0 OR snapshot_schedule != '');
+ALTER TABLE global_settings ADD COLUMN snapshot_keep_weekly INTEGER NOT NULL DEFAULT 0 CHECK (snapshot_keep_weekly = 0 OR snapshot_schedule != '');
+ALTER TABLE global_settings ADD COLUMN snapshot_keep_monthly INTEGER NOT NULL DEFAULT 0 CHECK (snapshot_keep_monthly = 0 OR snapshot_schedule != '');`)
+		return err
+	},
+	func(tx *txn, _ *zap.Logger) error {
+
+		_, err := tx.Exec(`
+ALTER TABLE multipart_uploads ADD COLUMN checksum_algorithm TEXT NOT NULL DEFAULT '' CHECK (checksum_algorithm IN ('', 'CRC32', 'CRC32C', 'CRC64NVME', 'SHA1', 'SHA256'));
+ALTER TABLE multipart_uploads ADD COLUMN checksum_type TEXT NOT NULL DEFAULT '' CHECK (checksum_type IN ('', 'COMPOSITE', 'FULL_OBJECT')) CHECK ((checksum_algorithm = '') = (checksum_type = ''));
+ALTER TABLE multipart_parts ADD COLUMN checksum BLOB;
+ALTER TABLE object_parts ADD COLUMN checksum BLOB;`)
+		return err
+	},
+	// record when each version stopped being current
+	func(tx *txn, _ *zap.Logger) error {
+		_, err := tx.Exec(`
+ALTER TABLE objects ADD COLUMN noncurrent_at INTEGER;
+UPDATE objects SET noncurrent_at = COALESCE((
+	SELECT nxt.updated_at FROM objects nxt
+	WHERE nxt.bucket_id = objects.bucket_id AND nxt.name = objects.name AND nxt.seq > objects.seq
+	ORDER BY nxt.seq LIMIT 1
+), updated_at) WHERE is_latest = FALSE;
+CREATE INDEX objects_noncurrent_at_idx ON objects(bucket_id, noncurrent_at) WHERE is_latest = FALSE;
+CREATE INDEX objects_delete_marker_updated_at_idx ON objects(bucket_id, updated_at) WHERE is_latest = TRUE AND is_delete_marker = TRUE;`)
+		return err
+	},
+	// make user names unique regardless of case
+	func(tx *txn, _ *zap.Logger) error {
+		// names differing only in case cannot be merged automatically, since
+		// each may own buckets and access keys, so the operator has to delete
+		// all but one of them with the previous release first
+		rows, err := tx.Query(`SELECT name FROM users WHERE LOWER(name) IN (SELECT LOWER(name) FROM users GROUP BY LOWER(name) HAVING COUNT(*) > 1) ORDER BY LOWER(name), name`)
+		if err != nil {
+			return err
+		}
+		var conflicts []string
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				rows.Close()
+				return err
+			}
+			conflicts = append(conflicts, name)
+		}
+		// an iteration that stopped on an error must not pass for a complete
+		// list
+		err = rows.Err()
+		if closeErr := rows.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return err
+		} else if len(conflicts) > 0 {
+			return fmt.Errorf("user names must be unique regardless of case, delete all but one of %s before upgrading", strings.Join(conflicts, ", "))
+		}
+
+		_, err = tx.Exec(`CREATE UNIQUE INDEX users_name_nocase_idx ON users(name COLLATE NOCASE);`)
+		return err
+	},
+	func(tx *txn, _ *zap.Logger) error {
+		_, err := tx.Exec(`CREATE TABLE multipart_upload_tags (
+    upload_id BLOB NOT NULL,
+    position INTEGER NOT NULL, -- keeps the order the client gave
+    tag_key TEXT NOT NULL,
+    tag_value TEXT NOT NULL,
+    FOREIGN KEY (upload_id) REFERENCES multipart_uploads(upload_id) ON DELETE CASCADE,
+    PRIMARY KEY (upload_id, tag_key)
+) WITHOUT ROWID;`)
+		return err
+	},
+	func(tx *txn, _ *zap.Logger) error {
+		_, err := tx.Exec(`
+ALTER TABLE multipart_uploads ADD COLUMN versioning_enabled INTEGER CHECK (versioning_enabled IN (FALSE, TRUE));
+ALTER TABLE objects ADD COLUMN upload_id BLOB;
+CREATE UNIQUE INDEX objects_upload_id_idx ON objects(upload_id) WHERE upload_id IS NOT NULL;`)
 		return err
 	},
 }

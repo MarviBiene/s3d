@@ -84,12 +84,12 @@ func TestBucketLifecycleConfiguration(t *testing.T) {
 	err = s3Tester.PutBucketLifecycleConfiguration(t.Context(), "nonexistent", rules)
 	testutil.AssertS3Error(t, s3errs.ErrNoSuchBucket, err)
 
-	// a malformed configuration maps onto ErrMalformedXML
+	// a rule without an action is refused as S3 refuses it
 	err = s3Tester.PutBucketLifecycleConfiguration(t.Context(), bucket, []types.LifecycleRule{{
 		Status: types.ExpirationStatusEnabled,
 		Filter: &types.LifecycleRuleFilter{Prefix: aws.String("")},
 	}})
-	testutil.AssertS3Error(t, s3errs.ErrMalformedXML, err)
+	testutil.AssertS3Error(t, s3errs.ErrInvalidRequestLifecycleAction, err)
 
 	// an unsupported feature maps onto ErrNotImplemented; a transition must be
 	// rejected, not silently dropped from the stored configuration
@@ -201,6 +201,9 @@ func TestLifecycleCutoffs(t *testing.T) {
 		// a shortened day duration drops the calendar anchoring: 5 "days" of
 		// 10s is a flat 50s before now.
 		{"accelerated days", &s3.LifecycleExpiration{Days: 5}, 10 * time.Second, now.Add(-50 * time.Second), true},
+		// a window that overflows int64 nanoseconds reaches nothing rather
+		// than wrapping to a cutoff in the future
+		{"overflowing days", &s3.LifecycleExpiration{Days: 106752}, 0, time.Time{}, true},
 		{"past date", &s3.LifecycleExpiration{Date: "2020-01-01T00:00:00.000Z"}, 0, now, true},
 		{"future date", &s3.LifecycleExpiration{Date: "2030-01-01T00:00:00.000Z"}, 0, time.Time{}, false},
 		{"delete marker only", &s3.LifecycleExpiration{ExpiredObjectDeleteMarker: aws.Bool(true)}, 0, time.Time{}, false},
@@ -225,6 +228,27 @@ func TestLifecycleCutoffs(t *testing.T) {
 	want := time.Date(2026, 6, 4, 0, 0, 0, 0, time.UTC)
 	if got := abort.AbortCutoff(now, 24*time.Hour); !got.Equal(want) {
 		t.Fatalf("expected abort cutoff %v, got %v", want, got)
+	}
+
+	// NoncurrentDays is anchored the same way, 30 days before 2026-06-09T12:00Z
+	// is 2026-05-10T00:00Z
+	aged := &s3.LifecycleNoncurrentVersionExpiration{NoncurrentDays: 30}
+	want = time.Date(2026, 5, 10, 0, 0, 0, 0, time.UTC)
+	if got := aged.NoncurrentCutoff(now, 24*time.Hour); !got.Equal(want) {
+		t.Fatalf("expected noncurrent cutoff %v, got %v", want, got)
+	}
+
+	// without NoncurrentDays the cutoff is now, so a version demoted moments
+	// ago still qualifies and only the retain count holds it back
+	counted := &s3.LifecycleNoncurrentVersionExpiration{NewerNoncurrentVersions: aws.Int(5)}
+	if got := counted.NoncurrentCutoff(now, 24*time.Hour); !got.Equal(now) {
+		t.Fatalf("expected noncurrent cutoff %v, got %v", now, got)
+	}
+	if got := counted.Retain(); got != 5 {
+		t.Fatalf("expected retain 5, got %d", got)
+	}
+	if got := aged.Retain(); got != 0 {
+		t.Fatalf("expected retain 0 when unset, got %d", got)
 	}
 }
 
@@ -258,16 +282,15 @@ func TestLifecycleConfigurationValidate(t *testing.T) {
 		{"bad status", s3.LifecycleConfiguration{Rules: []s3.LifecycleRule{{Status: "Bogus", Expiration: &s3.LifecycleExpiration{Days: 1}}}}, s3errs.ErrMalformedXML},
 		{"prefix and filter", enabled(s3.LifecycleRule{Prefix: aws.String(""), Filter: &s3.LifecycleFilter{}, Expiration: &s3.LifecycleExpiration{Days: 1}}), s3errs.ErrMalformedXML},
 		{"no prefix or filter", s3.LifecycleConfiguration{Rules: []s3.LifecycleRule{{Status: s3.LifecycleStatusEnabled, Expiration: &s3.LifecycleExpiration{Days: 1}}}}, s3errs.ErrMalformedXML},
-		{"no action", enabled(s3.LifecycleRule{}), s3errs.ErrMalformedXML},
+		{"no action", enabled(s3.LifecycleRule{}), s3errs.ErrInvalidRequestLifecycleAction},
 		{"days and date", enabled(s3.LifecycleRule{Expiration: &s3.LifecycleExpiration{Days: 1, Date: "2020-01-01T00:00:00.000Z"}}), s3errs.ErrMalformedXML},
 		{"negative days", enabled(s3.LifecycleRule{Expiration: &s3.LifecycleExpiration{Days: -1}}), s3errs.ErrInvalidArgument},
 		{"zero days", enabled(s3.LifecycleRule{Expiration: &s3.LifecycleExpiration{}}), s3errs.ErrInvalidArgument},
 		{"bad date", enabled(s3.LifecycleRule{Expiration: &s3.LifecycleExpiration{Date: "not-a-date"}}), s3errs.ErrMalformedXML},
 		{"non-midnight date", enabled(s3.LifecycleRule{Expiration: &s3.LifecycleExpiration{Date: "2020-01-01T12:34:56Z"}}), s3errs.ErrInvalidArgument},
-		{"expired delete marker unsupported", enabled(s3.LifecycleRule{Expiration: &s3.LifecycleExpiration{ExpiredObjectDeleteMarker: aws.Bool(true)}}), s3errs.ErrNotImplemented},
 		{"days and expired delete marker", enabled(s3.LifecycleRule{Expiration: &s3.LifecycleExpiration{Days: 1, ExpiredObjectDeleteMarker: aws.Bool(true)}}), s3errs.ErrMalformedXML},
 		{"abort zero days", enabled(s3.LifecycleRule{AbortIncompleteMultipartUpload: &s3.AbortIncompleteMultipartUpload{DaysAfterInitiation: 0}}), s3errs.ErrMalformedXML},
-		{"tag filter", enabled(s3.LifecycleRule{Filter: &s3.LifecycleFilter{Tag: &s3.LifecycleTag{Key: "k", Value: "v"}}, Expiration: &s3.LifecycleExpiration{Days: 1}}), s3errs.ErrNotImplemented},
+		{"tag filter", enabled(s3.LifecycleRule{Filter: &s3.LifecycleFilter{Tag: &s3.Tag{Key: "k", Value: "v"}}, Expiration: &s3.LifecycleExpiration{Days: 1}}), nil},
 		{"filter prefix and and", enabled(s3.LifecycleRule{Filter: &s3.LifecycleFilter{Prefix: aws.String("a/"), And: &s3.LifecycleAndOperator{Prefix: aws.String("b/")}}, Expiration: &s3.LifecycleExpiration{Days: 1}}), s3errs.ErrMalformedXML},
 		{"empty and filter", enabled(s3.LifecycleRule{Filter: &s3.LifecycleFilter{And: &s3.LifecycleAndOperator{}}, Expiration: &s3.LifecycleExpiration{Days: 1}}), s3errs.ErrMalformedXML},
 		{"size greater than filter", enabled(s3.LifecycleRule{Filter: &s3.LifecycleFilter{ObjectSizeGreaterThan: aws.Int64(128)}, Expiration: &s3.LifecycleExpiration{Days: 1}}), nil},
@@ -287,12 +310,25 @@ func TestLifecycleConfigurationValidate(t *testing.T) {
 		{"and size filter with abort", enabled(s3.LifecycleRule{Filter: &s3.LifecycleFilter{And: &s3.LifecycleAndOperator{Prefix: aws.String("logs/"), ObjectSizeLessThan: aws.Int64(1000)}}, AbortIncompleteMultipartUpload: &s3.AbortIncompleteMultipartUpload{DaysAfterInitiation: 7}}), s3errs.ErrInvalidRequest},
 		{"size filter with abort and expiration", enabled(s3.LifecycleRule{Filter: &s3.LifecycleFilter{ObjectSizeGreaterThan: aws.Int64(1000)}, Expiration: &s3.LifecycleExpiration{Days: 1}, AbortIncompleteMultipartUpload: &s3.AbortIncompleteMultipartUpload{DaysAfterInitiation: 7}}), s3errs.ErrInvalidRequest},
 		{"prefix filter with abort", enabled(s3.LifecycleRule{Filter: &s3.LifecycleFilter{Prefix: aws.String("logs/")}, AbortIncompleteMultipartUpload: &s3.AbortIncompleteMultipartUpload{DaysAfterInitiation: 7}}), nil},
-		{"inverted size range", enabled(s3.LifecycleRule{Filter: &s3.LifecycleFilter{And: &s3.LifecycleAndOperator{ObjectSizeGreaterThan: aws.Int64(1024), ObjectSizeLessThan: aws.Int64(128)}}, Expiration: &s3.LifecycleExpiration{Days: 1}}), s3errs.ErrInvalidArgument},
-		{"empty size range", enabled(s3.LifecycleRule{Filter: &s3.LifecycleFilter{And: &s3.LifecycleAndOperator{ObjectSizeGreaterThan: aws.Int64(128), ObjectSizeLessThan: aws.Int64(128)}}, Expiration: &s3.LifecycleExpiration{Days: 1}}), s3errs.ErrInvalidArgument},
+		{"inverted size range", enabled(s3.LifecycleRule{Filter: &s3.LifecycleFilter{And: &s3.LifecycleAndOperator{ObjectSizeGreaterThan: aws.Int64(1024), ObjectSizeLessThan: aws.Int64(128)}}, Expiration: &s3.LifecycleExpiration{Days: 1}}), s3errs.ErrInvalidRequestLifecycleSize},
+		{"empty size range", enabled(s3.LifecycleRule{Filter: &s3.LifecycleFilter{And: &s3.LifecycleAndOperator{ObjectSizeGreaterThan: aws.Int64(128), ObjectSizeLessThan: aws.Int64(128)}}, Expiration: &s3.LifecycleExpiration{Days: 1}}), s3errs.ErrInvalidRequestLifecycleSize},
 		{"negative size bound", enabled(s3.LifecycleRule{Filter: &s3.LifecycleFilter{ObjectSizeGreaterThan: aws.Int64(-1)}, Expiration: &s3.LifecycleExpiration{Days: 1}}), s3errs.ErrInvalidArgument},
-		{"and tag filter", enabled(s3.LifecycleRule{Filter: &s3.LifecycleFilter{And: &s3.LifecycleAndOperator{Prefix: aws.String("logs/"), Tags: []s3.LifecycleTag{{Key: "k", Value: "v"}}}}, Expiration: &s3.LifecycleExpiration{Days: 1}}), s3errs.ErrNotImplemented},
+		{"and tag filter", enabled(s3.LifecycleRule{Filter: &s3.LifecycleFilter{And: &s3.LifecycleAndOperator{Prefix: aws.String("logs/"), Tags: s3.TagSet{{Key: "k", Value: "v"}}}}, Expiration: &s3.LifecycleExpiration{Days: 1}}), nil},
+		{"duplicate tag keys", enabled(s3.LifecycleRule{Filter: &s3.LifecycleFilter{And: &s3.LifecycleAndOperator{Tags: s3.TagSet{{Key: "k", Value: "v"}, {Key: "k", Value: "w"}}}}, Expiration: &s3.LifecycleExpiration{Days: 1}}), s3errs.ErrInvalidTag},
+		{"abort with tag filter", enabled(s3.LifecycleRule{Filter: &s3.LifecycleFilter{Tag: &s3.Tag{Key: "k", Value: "v"}}, AbortIncompleteMultipartUpload: &s3.AbortIncompleteMultipartUpload{DaysAfterInitiation: 1}}), s3errs.ErrInvalidRequest},
 		{"transition action", enabled(s3.LifecycleRule{Expiration: &s3.LifecycleExpiration{Days: 1}, Transitions: []s3.LifecycleUnsupportedAction{{}}}), s3errs.ErrNotImplemented},
-		{"noncurrent version expiration action", enabled(s3.LifecycleRule{Expiration: &s3.LifecycleExpiration{Days: 1}, NoncurrentVersionExpiration: &s3.LifecycleUnsupportedAction{}}), s3errs.ErrNotImplemented},
+		{"noncurrent version transition action", enabled(s3.LifecycleRule{Expiration: &s3.LifecycleExpiration{Days: 1}, NoncurrentVersionTransitions: []s3.LifecycleUnsupportedAction{{}}}), s3errs.ErrNotImplemented},
+		{"noncurrent days", enabled(s3.LifecycleRule{NoncurrentVersionExpiration: &s3.LifecycleNoncurrentVersionExpiration{NoncurrentDays: 30}}), nil},
+		{"noncurrent days with expiration", enabled(s3.LifecycleRule{Expiration: &s3.LifecycleExpiration{Days: 60}, NoncurrentVersionExpiration: &s3.LifecycleNoncurrentVersionExpiration{NoncurrentDays: 30}}), nil},
+		{"newer noncurrent versions", enabled(s3.LifecycleRule{NoncurrentVersionExpiration: &s3.LifecycleNoncurrentVersionExpiration{NewerNoncurrentVersions: aws.Int(10)}}), nil},
+		{"newer noncurrent versions at limit", enabled(s3.LifecycleRule{NoncurrentVersionExpiration: &s3.LifecycleNoncurrentVersionExpiration{NewerNoncurrentVersions: aws.Int(100)}}), nil},
+		{"newer noncurrent versions above limit", enabled(s3.LifecycleRule{NoncurrentVersionExpiration: &s3.LifecycleNoncurrentVersionExpiration{NewerNoncurrentVersions: aws.Int(101)}}), s3errs.ErrInvalidArgument},
+		{"newer noncurrent versions below one", enabled(s3.LifecycleRule{NoncurrentVersionExpiration: &s3.LifecycleNoncurrentVersionExpiration{NewerNoncurrentVersions: aws.Int(0)}}), s3errs.ErrInvalidArgument},
+		{"newer noncurrent versions without filter", s3.LifecycleConfiguration{Rules: []s3.LifecycleRule{{Status: s3.LifecycleStatusEnabled, Prefix: aws.String("logs/"), NoncurrentVersionExpiration: &s3.LifecycleNoncurrentVersionExpiration{NewerNoncurrentVersions: aws.Int(10)}}}}, s3errs.ErrInvalidRequest},
+		{"negative noncurrent days", enabled(s3.LifecycleRule{NoncurrentVersionExpiration: &s3.LifecycleNoncurrentVersionExpiration{NoncurrentDays: -1}}), s3errs.ErrInvalidArgumentNoncurrentDays},
+		{"empty noncurrent expiration", enabled(s3.LifecycleRule{NoncurrentVersionExpiration: &s3.LifecycleNoncurrentVersionExpiration{}}), s3errs.ErrInvalidArgumentNoncurrentDays},
+		{"expired delete marker", enabled(s3.LifecycleRule{Expiration: &s3.LifecycleExpiration{ExpiredObjectDeleteMarker: aws.Bool(true)}}), nil},
+		{"expired delete marker with noncurrent expiration", enabled(s3.LifecycleRule{Expiration: &s3.LifecycleExpiration{ExpiredObjectDeleteMarker: aws.Bool(true)}, NoncurrentVersionExpiration: &s3.LifecycleNoncurrentVersionExpiration{NoncurrentDays: 30}}), nil},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -317,12 +353,12 @@ func TestLifecycleExpirationHeader(t *testing.T) {
 	// the soonest applicable enabled rule wins: 2026-06-11 09:30 + 3 days =
 	// 2026-06-14 09:30, rounded up to the next midnight = 2026-06-15.
 	want := `expiry-date="Mon, 15 Jun 2026 00:00:00 GMT", rule-id="soon"`
-	if got := config.ExpirationHeader("logs/app.log", 512, mod); got != want {
+	if got := config.ExpirationHeader("logs/app.log", 512, mod, nil); got != want {
 		t.Fatalf("expected %q, got %q", want, got)
 	}
 
 	// no rule matches a different prefix
-	if got := config.ExpirationHeader("data/app.log", 512, mod); got != "" {
+	if got := config.ExpirationHeader("data/app.log", 512, mod, nil); got != "" {
 		t.Fatalf("expected no header, got %q", got)
 	}
 
@@ -331,14 +367,32 @@ func TestLifecycleExpirationHeader(t *testing.T) {
 	sized := s3.LifecycleConfiguration{Rules: []s3.LifecycleRule{
 		{ID: "big", Status: s3.LifecycleStatusEnabled, Filter: &s3.LifecycleFilter{ObjectSizeGreaterThan: aws.Int64(1024)}, Expiration: &s3.LifecycleExpiration{Days: 3}},
 	}}
-	if got := sized.ExpirationHeader("logs/app.log", 2048, mod); got == "" {
+	if got := sized.ExpirationHeader("logs/app.log", 2048, mod, nil); got == "" {
 		t.Fatal("expected a header for an object above the lower bound")
 	}
-	if got := sized.ExpirationHeader("logs/app.log", 1024, mod); got != "" {
+	if got := sized.ExpirationHeader("logs/app.log", 1024, mod, nil); got != "" {
 		t.Fatalf("expected no header at the excluded bound, got %q", got)
 	}
-	if got := sized.ExpirationHeader("logs/app.log", -1, mod); got != "" {
+	if got := sized.ExpirationHeader("logs/app.log", -1, mod, nil); got != "" {
 		t.Fatalf("expected no header for an unknown size, got %q", got)
+	}
+
+	// a rule filtering by tags is reported only for an object carrying all of
+	// them, as well as matching the rule's prefix
+	tagged := s3.LifecycleConfiguration{Rules: []s3.LifecycleRule{
+		{ID: "tagged", Status: s3.LifecycleStatusEnabled, Filter: &s3.LifecycleFilter{And: &s3.LifecycleAndOperator{Prefix: aws.String("logs/"), Tags: s3.TagSet{{Key: "project", Value: "one"}, {Key: "empty", Value: ""}}}}, Expiration: &s3.LifecycleExpiration{Days: 3}},
+	}}
+	if got := tagged.ExpirationHeader("logs/app.log", 512, mod, s3.TagSet{{Key: "empty", Value: ""}, {Key: "project", Value: "one"}, {Key: "extra", Value: "x"}}); got == "" {
+		t.Fatal("expected a header for an object carrying every tag")
+	}
+	if got := tagged.ExpirationHeader("logs/app.log", 512, mod, s3.TagSet{{Key: "project", Value: "one"}}); got != "" {
+		t.Fatalf("expected no header for an object missing a tag, got %q", got)
+	}
+	if got := tagged.ExpirationHeader("logs/app.log", 512, mod, s3.TagSet{{Key: "project", Value: "two"}, {Key: "empty", Value: ""}}); got != "" {
+		t.Fatalf("expected no header for a different tag value, got %q", got)
+	}
+	if got := tagged.ExpirationHeader("data/app.log", 512, mod, s3.TagSet{{Key: "project", Value: "one"}, {Key: "empty", Value: ""}}); got != "" {
+		t.Fatalf("expected no header for a different prefix, got %q", got)
 	}
 }
 

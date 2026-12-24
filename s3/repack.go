@@ -110,7 +110,7 @@ func (s *s3) handleRepackPreview(jc jape.Context) {
 		jc.Error(err, http.StatusBadRequest)
 		return
 	}
-	preview, err := s.backend.RepackPreview(jc.Request.Context(), opts)
+	preview, err := s.admin.RepackPreview(jc.Request.Context(), opts)
 	if jc.Check("failed to preview slab repack", err) != nil {
 		return
 	}
@@ -118,7 +118,7 @@ func (s *s3) handleRepackPreview(jc jape.Context) {
 }
 
 func (s *s3) handleRepackStatus(jc jape.Context) {
-	status, err := s.backend.RepackStatus(jc.Request.Context())
+	status, err := s.admin.RepackStatus(jc.Request.Context())
 	if jc.Check("failed to get slab repack status", err) != nil {
 		return
 	}
@@ -130,7 +130,7 @@ func (s *s3) handleStartRepack(jc jape.Context) {
 	if jc.Decode(&opts) != nil {
 		return
 	}
-	status, err := s.backend.StartRepack(jc.Request.Context(), opts)
+	status, err := s.admin.StartRepack(jc.Request.Context(), opts)
 	switch {
 	case errors.Is(err, ErrRepackRunning):
 		jc.Error(err, http.StatusConflict)
@@ -146,7 +146,7 @@ func (s *s3) handleStartRepack(jc jape.Context) {
 }
 
 func (s *s3) handleCancelRepack(jc jape.Context) {
-	status, err := s.backend.CancelRepack(jc.Request.Context())
+	status, err := s.admin.CancelRepack(jc.Request.Context())
 	if jc.Check("failed to cancel slab repack", err) != nil {
 		return
 	}

@@ -2,4 +2,4 @@
 default: minor
 ---
 
-# Add bucket policies
+# Added GetPart

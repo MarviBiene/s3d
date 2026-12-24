@@ -21,6 +21,20 @@ func newDBVersion() string {
 	return hex.EncodeToString(frand.Bytes(32))
 }
 
+// ValidVersionID reports whether id has the form of a version ID issued by
+// [newDBVersion]: 32 bytes in lowercase hex.
+func (s *Store) ValidVersionID(id string) bool {
+	if len(id) != 64 {
+		return false
+	}
+	for _, c := range id {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 // reportedWriteVersion is the version ID to report for a write; only an enabled
 // bucket reports one.
 func reportedWriteVersion(status, v string) string {
@@ -35,6 +49,15 @@ func reportedWriteVersion(status, v string) string {
 // unversioned bucket reports nothing.
 func reportedDeleteVersion(status, v string) string {
 	if status == "" {
+		return ""
+	}
+	return s3.FormatVersion(v)
+}
+
+// reportedTaggingVersion is the version ID to report for a tagging request. An
+// unversioned bucket reports nothing unless the request addressed a version.
+func reportedTaggingVersion(status, v string, specified bool) string {
+	if status == "" && !specified {
 		return ""
 	}
 	return s3.FormatVersion(v)
@@ -59,7 +82,7 @@ type objectMutationResult struct {
 // fresh version and retains existing ones; otherwise the null version is
 // replaced. The replaced null version's data is orphaned only after the new row
 // exists, so data shared with it (a dedup or self-copy) is retained.
-func putObject(tx *txn, bid int64, name string, status string, contentMD5 [16]byte, meta map[string]string, length int64, partsCount int32, fileName *string, siaObject *objects.SiaObject, lock objectLock) (objectMutationResult, error) {
+func putObject(tx *txn, bid int64, name string, status string, contentMD5 [16]byte, meta map[string]string, tags s3.TagSet, length int64, partsCount int32, fileName *string, siaObject *objects.SiaObject, lock objectLock) (objectMutationResult, error) {
 	if meta == nil {
 		meta = make(map[string]string) // force '{}' instead of 'null' in JSON
 	}
@@ -74,7 +97,7 @@ func putObject(tx *txn, bid int64, name string, status string, contentMD5 [16]by
 	)
 	if status == s3.VersioningStatusEnabled {
 		version = newDBVersion()
-	} else if old, replacedOld, err = deleteObject(tx, bid, name, nullVersion, false); err != nil {
+	} else if old, replacedOld, err = deleteNullVersion(tx, bid, name); err != nil {
 		return objectMutationResult{}, fmt.Errorf("failed to delete null version: %w", err)
 	}
 
@@ -97,6 +120,8 @@ func putObject(tx *txn, bid int64, name string, status string, contentMD5 [16]by
 		sqlMetaJSON(meta), length, partsCount, sqlTime(time.Now()),
 		fileName, lock.Mode, lock.RetainUntil, lock.LegalHold); err != nil {
 		return objectMutationResult{}, fmt.Errorf("failed to insert object: %w", err)
+	} else if err := insertObjectTags(tx, bid, name, version, tags); err != nil {
+		return objectMutationResult{}, err
 	}
 
 	// a sia_object_id counts as uploaded even when a filename is kept as backup;
@@ -156,7 +181,7 @@ func deleteCurrentObject(tx *txn, bid int64, name string, status string, objectI
 			return objectMutationResult{}, err
 		}
 		var orphan objects.OrphanedFile
-		row, found, err := deleteObject(tx, bid, name, nullVersion, false)
+		row, found, err := deleteNullVersion(tx, bid, name)
 		if err != nil {
 			return objectMutationResult{}, fmt.Errorf("failed to delete null version: %w", err)
 		}

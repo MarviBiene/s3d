@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/SiaFoundation/s3d/s3/auth"
+	"github.com/SiaFoundation/s3d/s3/s3errs"
 )
 
 // AnonymousUserID is the aws:userid and aws:PrincipalAccount of anonymous
@@ -152,13 +153,13 @@ func (a *bucketAccess) actionPolicyContext(action string) (policyContext, error)
 		}
 		// a listing always has a limit; HeadBucket is not a listing
 		if a.request.Method == http.MethodGet {
-			maxKeys, err := parseClampedInt(query.Get("max-keys"), DefaultMaxBucketKeys, 0, MaxBucketKeys)
+			maxKeys, err := parseClampedInt(query.Get("max-keys"), DefaultMaxBucketKeys, 0, MaxBucketKeys, s3errs.ErrInvalidArgumentMaxKeys)
 			if err != nil {
 				return nil, err
 			}
 			extra["s3:max-keys"] = []string{strconv.FormatInt(maxKeys, 10)}
 		}
-	case actionGetObjectVersion, actionDeleteObjectVersion:
+	case actionGetObjectVersion, actionGetObjectVersionAttributes, actionDeleteObjectVersion:
 		if version := VersionFromQuery(query["versionId"]); version.Specified {
 			extra["s3:versionid"] = []string{FormatVersion(version.ID)}
 		}
@@ -168,6 +169,13 @@ func (a *bucketAccess) actionPolicyContext(action string) (policyContext, error)
 			extra["s3:if-match"] = []string{value}
 		}
 	case actionPutObject:
+		// a POST Object's handler supplies its form's tags. Invalid tags are
+		// left to the handler.
+		if a.headerTagConditions {
+			if tags, err := requestTags(a.request.Header); err == nil {
+				maps.Copy(extra, requestTagPolicyContext(tags))
+			}
+		}
 		// only CopyObject and UploadPartCopy, both PUTs, have a copy source
 		if source := a.request.Header.Get("X-Amz-Copy-Source"); source != "" && a.request.Method == http.MethodPut {
 			if bucket, object, _, err := parseSource(source); err == nil {
@@ -209,6 +217,39 @@ func objectLockPolicyContext(lock *ObjectLockState) policyContext {
 	}
 	if lock != nil && lock.LegalHold != "" {
 		extra["s3:object-lock-legal-hold"] = []string{lock.LegalHold}
+	}
+	return extra
+}
+
+// The condition key prefixes of a tag the request applies and of a tag already
+// on the version, each followed by the lowercase tag key.
+const (
+	requestObjectTagPrefix  = "s3:requestobjecttag/"
+	existingObjectTagPrefix = "s3:existingobjecttag/"
+)
+
+// requestTagPolicyContext returns the condition keys of the tags the request
+// applies.
+func requestTagPolicyContext(tags TagSet) policyContext {
+	extra := make(policyContext)
+	for _, tag := range tags {
+		// TagSet.validate rejects keys differing only in case, so each tag
+		// has its own condition key
+		extra[requestObjectTagPrefix+strings.ToLower(tag.Key)] = []string{tag.Value}
+		extra["s3:requestobjecttagkeys"] = append(extra["s3:requestobjecttagkeys"], tag.Key)
+	}
+	return extra
+}
+
+// existingTagPolicyContext returns the condition keys of the existing tags of
+// the version a request acts on.
+func existingTagPolicyContext(tags TagSet) policyContext {
+	if len(tags) == 0 {
+		return nil
+	}
+	extra := make(policyContext)
+	for _, tag := range tags {
+		extra[existingObjectTagPrefix+strings.ToLower(tag.Key)] = []string{tag.Value}
 	}
 	return extra
 }
@@ -335,14 +376,16 @@ var validConditionKeys = map[string]bool{
 }
 
 // conditionKeyPrefixes are the condition keys that take a tag key suffix.
+// s3:BucketTag is left out, so a policy using it is rejected. Unlike other keys
+// s3d cannot populate, it does not evaluate as missing: s3d stores bucket tags,
+// so a policy would expect them to apply.
 var conditionKeyPrefixes = []string{
 	"aws:principaltag/",
 	"aws:requesttag/",
 	"aws:resourcetag/",
 	"s3:accesspointtag/",
-	"s3:buckettag/",
-	"s3:existingobjecttag/",
-	"s3:requestobjecttag/",
+	existingObjectTagPrefix,
+	requestObjectTagPrefix,
 }
 
 // validConditionKey reports whether key is a known condition key, ignoring

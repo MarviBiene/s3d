@@ -15,11 +15,12 @@ permissions: {}
 
 jobs:
   test:
+    # Fork pushes already run the Linux tests and Debian build in go-test.yml.
+    if: github.repository == 'SiaFoundation/s3d'
     permissions:
       contents: read
-    uses: SiaFoundation/workflows/.github/workflows/go-test.yml@95130e8c532eb275d3e359b4c4ae97083ae96c8f # master
-    with:
-      go-version: "1.27"
+      pull-requests: read
+    uses: ./.github/workflows/go-test.yml
   tag:
     name: Tag Release
     needs:

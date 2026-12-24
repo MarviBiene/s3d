@@ -63,21 +63,22 @@ s3d config
 For more information on configuration options, see the
 [Configuration](#configuration) section below.
 
-Next, create a user and generate an access key pair:
+Once logged in, start `s3d` with
+
+```sh
+s3d
+```
+
+Then create a user and generate an access key pair:
 
 ```sh
 s3d users create <username>
 s3d keys create [--access-key <id> --secret-key <secret>] <username>
 ```
 
-The access key pair is auto-generated when both flags are omitted. Save the
-printed credentials. The secret key is only shown once.
-
-Once logged in and credentials are set up, start `s3d` with
-
-```sh
-s3d
-```
+The commands talk to the admin API of the running instance. The access key pair
+is auto-generated when both flags are omitted. Save the printed credentials. The
+secret key is only shown once.
 
 ## Docker
 
@@ -111,21 +112,21 @@ volumes:
 docker compose run --rm s3d login
 ```
 
-### 3. Create a user and access key
-
-```sh
-docker compose run --rm s3d users create <username>
-docker compose run --rm s3d keys create [--access-key <id> --secret-key <secret>] <username>
-```
-
-The access key pair is auto-generated when both flags are omitted. Save the
-printed credentials. The secret key is only shown once.
-
-### 4. Start `s3d`
+### 3. Start `s3d`
 
 ```sh
 docker compose up -d
 ```
+
+### 4. Create a user and access key
+
+```sh
+docker compose exec s3d s3d users create <username>
+docker compose exec s3d s3d keys create [--access-key <id> --secret-key <secret>] <username>
+```
+
+The access key pair is auto-generated when both flags are omitted. Save the
+printed credentials. The secret key is only shown once.
 
 ### Building the image
 
@@ -169,14 +170,16 @@ parts and assembled server-side on completion.
 
 Each part is uploaded individually to the Sia network. On completion, the parts
 are assembled into the final object. `UploadPartCopy` is supported for
-assembling objects from existing data without re-uploading.
+assembling objects from existing data without re-uploading. `GetPart` reads one
+part by its upload ID and number, during the upload and after completion, for
+uploads initiated on this version or later.
 
 ## Admin API
 
-`s3d` serves an admin API on a separate HTTP address for monitoring. It is
-always enabled and defaults to `127.0.0.1:8001`. The admin password is set
-during `s3d config`, or via `adminAddress` and `adminPassword` in the config
-file:
+`s3d` serves an admin API on a separate HTTP address for monitoring and for
+managing users and access keys. It is always enabled and defaults to
+`127.0.0.1:8001`. The admin password is set during `s3d config`, or via
+`adminAddress` and `adminPassword` in the config file:
 
 ```yaml
 adminAddress: 127.0.0.1:8001 # must differ from apiAddress
@@ -184,14 +187,28 @@ adminPassword: change-me # required
 ```
 
 Requests are authenticated via HTTP Basic authentication using the configured
-password; the username is ignored.
+password; the username is ignored. The API is served over plain HTTP and the
+password can issue access keys for every user, so keep the address on loopback
+or put a reverse proxy that terminates TLS in front of it.
 
 The admin API is documented in [`openapi.yml`](openapi.yml) and rendered at
-[api.sia.tech/s3d](https://api.sia.tech/s3d). It serves upload pipeline metrics
-in the Prometheus text exposition format.
+[api.sia.tech/s3d](https://api.sia.tech/s3d). It serves upload pipeline and
+snapshot metrics in the Prometheus text exposition format.
 
 ```sh
 curl -u ":change-me" http://127.0.0.1:8001/prometheus
+```
+
+Users and access keys are managed through the API. The `users` and `keys`
+commands call the same endpoints, so they need a running instance. A secret key
+is only returned when it is created.
+
+User names are unique regardless of case, as in AWS IAM, so `alice` and `Alice`
+name the same user. A name keeps the case it was created with.
+
+```sh
+curl -u ":change-me" -X POST http://127.0.0.1:8001/users -d '{"name":"alice"}'
+curl -u ":change-me" -X POST http://127.0.0.1:8001/keys -d '{"userName":"alice"}'
 ```
 
 ## Snapshots
@@ -226,6 +243,23 @@ s3d snapshots list
 reports whether the instance has finished syncing with the Sia network. Until it
 has, the list may be incomplete.
 
+### Scheduling
+
+`s3d` can take snapshots on a cron schedule and keep a number of daily, weekly
+and monthly ones.
+
+```sh
+s3d snapshots schedule set --keep-daily 7 --keep-weekly 4 --keep-monthly 12 "0 3 * * *"
+s3d snapshots schedule
+s3d snapshots schedule disable
+```
+
+The expression is standard cron or a descriptor like `@daily`, in the instance's
+local time zone. Each count keeps the newest scheduled snapshot of that many
+days, weeks or months and the sets are combined. At least one retention count
+must be positive. Retention never removes a snapshot created with
+`s3d snapshots create`.
+
 ### Deleting
 
 Deleting unpins the snapshot's Sia object and removes its record, releasing the
@@ -237,37 +271,110 @@ s3d snapshots delete 0d4f2c9a1b7e3568af0c21d9e4b85730c6a91f42db38e7051c9a6b24f80
 
 ### Restoring
 
-Restoring writes a snapshot's database into a new data directory. The
-destination must be empty or missing, so a restore can never overwrite an
-existing database.
+A restore downloads `s3d.db` from Sia into a new or empty directory. It
+recovers buckets, object metadata, users, access keys and bucket policies as
+they were when s3d took the snapshot. It leaves out later writes, objects
+that were still buffered on disk, and unfinished multipart uploads.
+
+If the local app key is missing or has been revoked, s3d asks for the indexer
+URL and the recovery phrase for the account that owns the snapshot. Open the
+URL that s3d prints and approve the connection to continue.
+
+After the download, s3d offers to copy your existing config if it finds one.
+The new `s3d.yml` points to the restored database. You can edit it before
+starting s3d.
+
+> [!WARNING]
+> Stop the original instance before starting s3d on the restored database.
+> Both instances use the same Sia app key, and their background jobs can
+> unpin each other's data. Background jobs continue to run while you
+> inspect the restored instance.
+>
+> Block normal client traffic before starting the restored instance.
+> Users, access keys and bucket policies revert to their state in the
+> snapshot. Before resuming traffic, reapply any access changes you made
+> since the snapshot.
+
+#### Running s3d directly, without Docker
 
 ```sh
 s3d snapshots restore
 ```
 
-With no arguments the command walks the whole recovery. When the machine has no
-app key it asks for the recovery phrase of the account holding the snapshots and
-registers in memory, leaving no database behind. It then lists the snapshots
-stored on the network, asks which one to restore and where to put it. Listing
-enumerates every object in the account, so it takes longer the more you have
-stored.
+`s3d snapshots restore` lists the snapshots on Sia by date, newest first.
+Enter a snapshot number, then the directory where s3d should save the database.
+Restoring by Sia object ID requires a destination. Append
+`--out <directory> <sia-object-id>` to the command.
 
-Given a Sia object ID the snapshot is fetched in a single request instead, with
-no enumeration and, on a machine that already holds an authorized app key, no
-prompts.
+Change into the restored directory and apply any `S3D_CONFIG_FILE` and
+`S3D_DATA_DIR` settings printed by restore. If there is no `s3d.yml` in
+that directory, run `s3d config` to create it and set an admin password.
+Then run `s3d`.
+Check that the `database` path in the `server started` message points to the
+restored `s3d.db`. Use your S3 client to list your buckets and download a
+known object.
+
+If you normally run s3d as a service, give the service the same working
+directory and environment to keep using the restored database. To switch
+back after inspecting it, press Ctrl+C and start s3d with its original
+working directory and environment.
+
+#### Running s3d with Docker Compose
+
+From the directory containing `docker-compose.yml`, restore the snapshot
+into the [Compose volume](#docker). This example keeps the original database
+at `/data/s3d.db` and writes the restored copy to `/data/restored/s3d.db`.
 
 ```sh
-s3d snapshots restore --out /srv/s3d-restored 0d4f2c9a1b7e3568af0c21d9e4b85730c6a91f42db38e7051c9a6b24f80d3e17
+docker compose run --rm s3d snapshots restore --out /data/restored
 ```
 
-Run `s3d config` for the restored directory before starting `s3d`. On startup
-the instance reconciles the restored database against the network, adopting the
-snapshots it finds there.
+To restore a specific snapshot, append its Sia object ID to the command.
+If you need a new config, run the wizard with the restored paths.
 
-A restore brings back the database as it was when the snapshot was taken.
-Objects written after that are not recovered. Objects still buffered on disk at
-the time had not reached Sia and are not part of the snapshot, nor are
-multipart uploads still in progress.
+```sh
+docker compose run --rm \
+  -e S3D_CONFIG_FILE=/data/restored/s3d.yml -e S3D_DATA_DIR=/data/restored s3d config
+```
+
+To inspect the restored database, stop the service and run s3d with the
+restored config and data directory.
+
+```sh
+docker compose stop s3d
+docker compose run --rm --service-ports \
+  -e S3D_CONFIG_FILE=/data/restored/s3d.yml -e S3D_DATA_DIR=/data/restored s3d
+```
+
+Check that the `server started` message in this terminal shows
+`/data/restored/s3d.db`. Use your S3 client to list your buckets and
+download a known object.
+
+Press Ctrl+C when you finish. To switch back, run `docker compose up -d`
+with the original Compose file. To keep the restored database, set these
+variables under the `s3d` service in `docker-compose.yml`.
+
+```yaml
+environment:
+  S3D_CONFIG_FILE: /data/restored/s3d.yml
+  S3D_DATA_DIR: /data/restored
+```
+
+Start the service with `docker compose up -d`. Run `docker compose logs s3d`
+and check that the latest `server started` message shows `/data/restored/s3d.db`.
+
+For an interactive restore into a fresh container, copy the `s3d` service in
+`docker-compose.yml` as `s3d-restored` with its own volume and run
+`docker compose run --rm -it s3d-restored snapshots restore`. The prompt
+defaults to `/data`, the container's data directory. Relative paths resolve
+against the container's working directory `/`, so type absolute paths under
+`/data`.
+
+#### Resuming scheduled snapshots
+
+Scheduled snapshots are disabled in the restored database. If you used them,
+[set the schedule and retention counts](#scheduling) after switching. With
+Compose, prefix the scheduling commands with `docker compose exec s3d`.
 
 ## HTTPS
 
@@ -301,7 +408,22 @@ AWS Signature V4 exclusively. SigV4A is not implemented. Supported
 (`s3.example.com/bucket/object`) and virtual-hosted-style
 (`bucket.s3.example.com/object`) addressing are supported.
 
-Bucket lifecycle configuration supports prefix-based `AbortIncompleteMultipartUpload` rules and current-object `Expiration` rules. Rules may also filter by object size with `ObjectSizeGreaterThan` and `ObjectSizeLessThan`, which exclude their own values, and a filter combining a non-empty prefix with size bounds must wrap them in `And`.
+Bucket lifecycle configuration supports `AbortIncompleteMultipartUpload` rules,
+`Expiration` of the current version, `NoncurrentVersionExpiration` of older
+versions, and `ExpiredObjectDeleteMarker` for a delete marker left as the last
+version of its key. A `Days` or `Date` expiration also removes such a marker
+once the marker itself is old enough, as S3 does.
+
+`NoncurrentVersionExpiration` honors `NoncurrentDays` and
+`NewerNoncurrentVersions`. The latter retains between 1 and 100 versions and
+requires a `Filter`, and when both are given a version expires only once it is
+both old enough and behind enough newer versions. Noncurrent age is counted from
+the moment a version was superseded, which is when its successor was written.
+
+Rules may filter by prefix, by tag and by object size with
+`ObjectSizeGreaterThan` and `ObjectSizeLessThan`, which exclude their own
+values. A filter combining more than one predicate must wrap them in `And`.
+Storage class transitions are rejected.
 
 Object Lock is supported in both `GOVERNANCE` and `COMPLIANCE` mode, with
 retention periods, legal holds and bucket default retention rules. Creating a
@@ -340,7 +462,7 @@ included in their `ListBuckets` response.
 `aws:userid` and `aws:PrincipalAccount` are the username, or `anonymous` for
 unsigned requests. `aws:PrincipalArn` is `arn:aws:iam::<username>:root`.
 Condition keys for unsupported features evaluate as missing. Unknown condition
-keys are rejected.
+keys are rejected, as is `s3:BucketTag`.
 
 This policy allows `alice` to read and write objects under `alice/`:
 
@@ -364,10 +486,10 @@ When running behind a reverse proxy, add its address to `s3.trustedProxies`.
 `X-Forwarded-For` and `X-Forwarded-Proto` are only used from trusted proxies.
 The proxy must overwrite these headers.
 
-Conditional requests are supported. `GetObject` and `HeadObject` honor
-`If-Match`, `If-None-Match`, `If-Modified-Since` and `If-Unmodified-Since`, and
-the copy source of `CopyObject` and `UploadPartCopy` honors the matching
-`x-amz-copy-source-if-*` headers.
+Conditional requests are supported. `GetObject`, `HeadObject` and
+`GetObjectAttributes` honor `If-Match`, `If-None-Match`, `If-Modified-Since`
+and `If-Unmodified-Since`, and the copy source of `CopyObject` and
+`UploadPartCopy` honors the matching `x-amz-copy-source-if-*` headers.
 
 `PutObject`, `CopyObject` and `CompleteMultipartUpload` honor `If-Match` and
 `If-None-Match` against the current version of the destination, evaluated
@@ -382,8 +504,24 @@ header against the body and echo the checksum back on the response. A trailing
 checksum sent with `PutObject` is validated and stored the same way.
 `HeadObject` and `GetObject` return the stored checksum and
 `x-amz-checksum-type` only when the request carries `x-amz-checksum-mode` set
-to `ENABLED`, and a ranged response never carries one. An object assembled by
-`CompleteMultipartUpload` has no checksum of its own yet.
+to `ENABLED`, and a response to a `Range` request never carries one. A read of
+a single part through `partNumber` returns that part's checksum rather than the
+object's, and a `partNumber` read of an object that was not uploaded in parts
+returns the object's own checksum.
+
+`CreateMultipartUpload` accepts an `x-amz-checksum-algorithm` of `CRC32`,
+`CRC32C`, `CRC64NVME`, `SHA1` or `SHA256` and an `x-amz-checksum-type` of
+`COMPOSITE` or `FULL_OBJECT`. `FULL_OBJECT` is allowed only for the three CRC
+algorithms, and `CRC64NVME` takes `FULL_OBJECT` only. When the type is omitted,
+`CRC64NVME` defaults to `FULL_OBJECT` and the others to `COMPOSITE`. Every part
+is hashed with the upload's algorithm whether or not the client sends a value
+of its own, and a part checksum of another algorithm is refused. A
+`CompleteMultipartUpload` request may omit the part checksum elements for
+either type and any element it carries must match the stored part digest.
+
+`CopyObject` keeps the source checksum and its type unchanged, where AWS would
+recompute a full object value, because s3d copies metadata without reading the
+data.
 
 ### Operations
 
@@ -402,16 +540,17 @@ to `ENABLED`, and a ranged response never carries one. An object assembled by
 | GetBucketAcl | ✗ | |
 | PutBucketAcl | ✗ | |
 | GetBucketPolicy | ✓ | |
-| PutBucketPolicy | ◐ | `Allow` only, principal `*` only, and only the four read actions listed above |
+| PutBucketPolicy | ◐ | Only the bucket owner may set a policy, and IAM users, roles and service principals are not supported |
 | DeleteBucketPolicy | ✓ | |
 | GetBucketPolicyStatus | ✓ | |
 | GetBucketLifecycle | ✓ | |
-| PutBucketLifecycle | ◐ | Prefix and object-size filters only, with `AbortIncompleteMultipartUpload` and current-object `Expiration` rules |
+| PutBucketLifecycle | ◐ | Storage class transitions are rejected, and tag and object-size filters cannot be used to abort uploads |
 | DeleteBucketLifecycle | ✓ | |
 | GetBucketCors | ✗ | |
 | PutBucketCors | ✗ | |
-| GetBucketTagging | ✗ | |
-| PutBucketTagging | ✗ | |
+| GetBucketTagging | ✓ | |
+| PutBucketTagging | ◐ | Tag keys differing only in case are rejected |
+| DeleteBucketTagging | ✓ | |
 | GetBucketEncryption | ✗ | |
 | PutBucketEncryption | ✗ | |
 | PublicAccessBlock | ✗ | |
@@ -422,6 +561,7 @@ to `ENABLED`, and a ranged response never carries one. An object assembled by
 | POST Object | ◐ | SigV4 signed forms only, the SigV2 form fields are not accepted |
 | GetObject | ✓ | |
 | HeadObject | ✓ | |
+| GetObjectAttributes | ✓ | |
 | DeleteObject | ✓ | |
 | DeleteObjects | ✓ | |
 | CopyObject | ✓ | |
@@ -430,8 +570,9 @@ to `ENABLED`, and a ranged response never carries one. An object assembled by
 | ListObjectVersions | ✓ | |
 | GetObjectAcl | ✗ | |
 | PutObjectAcl | ✗ | |
-| GetObjectTagging | ✗ | |
-| PutObjectTagging | ✗ | |
+| GetObjectTagging | ✓ | |
+| PutObjectTagging | ◐ | Tag keys differing only in case are rejected |
+| DeleteObjectTagging | ✓ | |
 | GetObjectRetention | ✓ | |
 | PutObjectRetention | ◐ | `EventHold` and `EventHoldDuration` are rejected |
 | GetObjectLegalHold | ✓ | |
@@ -444,6 +585,7 @@ to `ENABLED`, and a ranged response never carries one. An object assembled by
 | CompleteMultipartUpload | ✓ | |
 | AbortMultipartUpload | ✓ | |
 | ListParts | ✓ | |
+| GetPart | ✓ | |
 | ListMultipartUploads | ✓ | |
 
 ## Configuration
@@ -478,7 +620,7 @@ generate one.
 | Port | Protocol | Description |
 |------|----------|-------------|
 | 8000 | TCP | S3 API |
-| 8001 | TCP | Admin API (disabled by default, see [Admin API](#admin-api)) |
+| 8001 | TCP | Admin API, see [Admin API](#admin-api) |
 
 ### Default Paths
 
@@ -538,6 +680,6 @@ s3:
     - s3.example.com
 ```
 
-Access keys are managed via the `s3d users` and `s3d keys` CLI commands and
-stored in the SQLite database. See [Getting Started](#getting-started) for
-details.
+Access keys are managed via the `s3d users` and `s3d keys` CLI commands or
+the [Admin API](#admin-api) and stored in the SQLite database. See
+[Getting Started](#getting-started) for details.

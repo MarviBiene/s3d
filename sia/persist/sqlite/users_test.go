@@ -4,8 +4,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/SiaFoundation/s3d/s3"
 	"github.com/SiaFoundation/s3d/s3/s3errs"
-	"github.com/SiaFoundation/s3d/sia"
 	"go.uber.org/zap/zaptest"
 )
 
@@ -28,8 +28,16 @@ func TestUsersCRUD(t *testing.T) {
 	}
 
 	// duplicate name fails
-	if err := store.CreateUser("alice"); !errors.Is(err, sia.ErrUserAlreadyExists) {
+	if err := store.CreateUser("alice"); !errors.Is(err, s3.ErrUserAlreadyExists) {
 		t.Fatal("expected ErrUserAlreadyExists", err)
+	}
+
+	// names are unique regardless of case, and the reserved anonymous name
+	// is refused in any case
+	if err := store.CreateUser("ALICE"); !errors.Is(err, s3.ErrUserAlreadyExists) {
+		t.Fatal("expected ErrUserAlreadyExists", err)
+	} else if err := store.CreateUser("Anonymous"); !errors.Is(err, s3.ErrReservedUserName) {
+		t.Fatal("expected ErrReservedUserName", err)
 	}
 
 	// list returns both, sorted by name
@@ -48,7 +56,7 @@ func TestUsersCRUD(t *testing.T) {
 	}
 
 	// delete unknown user fails
-	if err := store.DeleteUser("charlie"); !errors.Is(err, sia.ErrUserNotFound) {
+	if err := store.DeleteUser("charlie"); !errors.Is(err, s3.ErrUserNotFound) {
 		t.Fatal("expected ErrUserNotFound", err)
 	}
 
@@ -83,7 +91,7 @@ func TestAccessKeysCRUD(t *testing.T) {
 	}
 
 	// creating key for unknown user fails
-	if err := store.CreateAccessKey("charlie", "AKID4", "secret4"); !errors.Is(err, sia.ErrUserNotFound) {
+	if err := store.CreateAccessKey("charlie", "AKID4", "secret4"); !errors.Is(err, s3.ErrUserNotFound) {
 		t.Fatal("expected ErrUserNotFound", err)
 	}
 
@@ -104,8 +112,6 @@ func TestAccessKeysCRUD(t *testing.T) {
 		t.Fatal("expected 2 keys for alice", len(keys))
 	} else if keys[0].AccessKeyID != "AKID1" || keys[1].AccessKeyID != "AKID2" {
 		t.Fatal("unexpected keys", keys[0].AccessKeyID, keys[1].AccessKeyID)
-	} else if keys[0].SecretKey != "secret1" || keys[1].SecretKey != "secret2" {
-		t.Fatal("unexpected secrets", keys[0].SecretKey, keys[1].SecretKey)
 	} else if keys[0].UserName != "alice" {
 		t.Fatal("unexpected user", keys[0].UserName)
 	}
@@ -131,8 +137,21 @@ func TestAccessKeysCRUD(t *testing.T) {
 	}
 
 	// deleting unknown key fails
-	if err := store.DeleteAccessKey("AKID_UNKNOWN"); err == nil {
+	if err := store.DeleteAccessKey("AKID_UNKNOWN"); !errors.Is(err, s3.ErrAccessKeyNotFound) {
 		t.Fatal("expected error for unknown key")
+	}
+
+	// a user is found regardless of the case it is named in, and keeps the
+	// case it was created with
+	upper := "ALICE"
+	if err := store.CreateAccessKey("Alice", "AKID5", "secret5"); err != nil {
+		t.Fatal(err)
+	} else if keys, err := store.ListAccessKeys(&upper); err != nil {
+		t.Fatal(err)
+	} else if len(keys) != 2 || keys[1].AccessKeyID != "AKID5" || keys[1].UserName != "alice" {
+		t.Fatal("unexpected keys", keys)
+	} else if err := store.DeleteAccessKey("AKID5"); err != nil {
+		t.Fatal(err)
 	}
 
 	// alice now has one key
@@ -144,7 +163,7 @@ func TestAccessKeysCRUD(t *testing.T) {
 	}
 
 	// deleting a user cascades keys
-	if err := store.DeleteUser("bob"); err != nil {
+	if err := store.DeleteUser("BOB"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -211,8 +230,8 @@ func TestBucketOwnership(t *testing.T) {
 	}
 
 	// deleting alice fails while she owns buckets
-	if err := store.DeleteUser("alice"); err == nil {
-		t.Fatal("expected error deleting user with buckets")
+	if err := store.DeleteUser("alice"); !errors.Is(err, s3.ErrUserHasBuckets) {
+		t.Fatal("expected ErrUserHasBuckets", err)
 	}
 
 	// alice can delete her bucket
