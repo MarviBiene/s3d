@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -103,6 +104,9 @@ var cfg = Config{
 	S3: S3{},
 }
 
+// configFile is the absolute path of the loaded config file, empty when none was found.
+var configFile string
+
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
@@ -140,12 +144,24 @@ func main() {
 	snapshotsListCmd := flagg.New("list", snapshotsListUsage)
 	snapshotsDeleteCmd := flagg.New("delete", snapshotsDeleteUsage)
 	snapshotsRestoreCmd := flagg.New("restore", snapshotsRestoreUsage)
+	snapshotsScheduleCmd := flagg.New("schedule", snapshotsScheduleUsage)
+	snapshotsScheduleSetCmd := flagg.New("set", snapshotsScheduleSetUsage)
+	snapshotsScheduleDisableCmd := flagg.New("disable", snapshotsScheduleDisableUsage)
 
 	var snapshotsRestoreOut string
 	snapshotsRestoreCmd.StringVar(&snapshotsRestoreOut, "out", "", "empty or missing directory to restore the database into")
+	var snapshotsSchedule s3.SnapshotSchedule
+	snapshotsScheduleSetCmd.IntVar(&snapshotsSchedule.KeepDaily, "keep-daily", 0, "days of scheduled snapshots kept")
+	snapshotsScheduleSetCmd.IntVar(&snapshotsSchedule.KeepWeekly, "keep-weekly", 0, "weeks of scheduled snapshots kept")
+	snapshotsScheduleSetCmd.IntVar(&snapshotsSchedule.KeepMonthly, "keep-monthly", 0, "months of scheduled snapshots kept")
 
 	// attempt to load the config file
-	configPath := tryLoadConfig()
+	configFile = tryLoadConfig()
+	if configFile != "" {
+		var err error
+		configFile, err = filepath.Abs(configFile)
+		checkFatalError("failed to get absolute path of config file", err)
+	}
 
 	// apply environment variable overrides
 	applyEnvVars(&cfg)
@@ -186,6 +202,13 @@ func main() {
 					{Cmd: snapshotsListCmd},
 					{Cmd: snapshotsDeleteCmd},
 					{Cmd: snapshotsRestoreCmd},
+					{
+						Cmd: snapshotsScheduleCmd,
+						Sub: []flagg.Tree{
+							{Cmd: snapshotsScheduleSetCmd},
+							{Cmd: snapshotsScheduleDisableCmd},
+						},
+					},
 				},
 			},
 		},
@@ -208,7 +231,7 @@ func main() {
 			os.Exit(1)
 		}
 
-		runConfigCmd(configPath)
+		runConfigCmd(configFile)
 		return
 	case loginCmd:
 		if len(cmd.Args()) != 0 {
@@ -216,7 +239,7 @@ func main() {
 			os.Exit(1)
 		}
 
-		runLoginCmd(ctx, configPath, disableStdin)
+		runLoginCmd(ctx, configFile, disableStdin)
 		return
 	case statusCmd:
 		runStatus(ctx, statusCmd)
@@ -231,13 +254,13 @@ func main() {
 		}
 		return
 	case usersCreateCmd:
-		runUsersCreate(usersCreateCmd)
+		runUsersCreate(ctx, usersCreateCmd)
 		return
 	case usersDeleteCmd:
-		runUsersDelete(usersDeleteCmd)
+		runUsersDelete(ctx, usersDeleteCmd)
 		return
 	case usersListCmd:
-		runUsersList(usersListCmd)
+		runUsersList(ctx, usersListCmd)
 		return
 	case keysCmd:
 		cmd.Usage()
@@ -246,13 +269,13 @@ func main() {
 		}
 		return
 	case keysCreateCmd:
-		runKeysCreate(keysCreateCmd, keysCreateAccessKey, keysCreateSecretKey)
+		runKeysCreate(ctx, keysCreateCmd, keysCreateAccessKey, keysCreateSecretKey)
 		return
 	case keysDeleteCmd:
-		runKeysDelete(keysDeleteCmd)
+		runKeysDelete(ctx, keysDeleteCmd)
 		return
 	case keysListCmd:
-		runKeysList(keysListCmd)
+		runKeysList(ctx, keysListCmd)
 		return
 	case snapshotsCmd:
 		cmd.Usage()
@@ -271,6 +294,15 @@ func main() {
 		return
 	case snapshotsRestoreCmd:
 		runSnapshotsRestore(ctx, snapshotsRestoreCmd, snapshotsRestoreOut)
+		return
+	case snapshotsScheduleCmd:
+		runSnapshotsSchedule(ctx, snapshotsScheduleCmd)
+		return
+	case snapshotsScheduleSetCmd:
+		runSnapshotsScheduleSet(ctx, snapshotsScheduleSetCmd, snapshotsSchedule)
+		return
+	case snapshotsScheduleDisableCmd:
+		runSnapshotsScheduleDisable(ctx, snapshotsScheduleDisableCmd)
 		return
 	case rootCmd:
 		if len(cmd.Args()) != 0 {
@@ -464,7 +496,7 @@ func main() {
 		}
 	}()
 
-	log.Info("server started", zap.Stringer("admin", adminListener.Addr()), zap.Stringer("application", adminAPIListener.Addr()))
+	log.Info("server started", zap.Stringer("admin", adminListener.Addr()), zap.Stringer("application", adminAPIListener.Addr()), zap.String("database", filepath.Join(cfg.Directory, "s3d.db")))
 	<-ctx.Done()
 	log.Info("shutdown signal received...attempting graceful shutdown...")
 
@@ -490,8 +522,11 @@ func main() {
 func checkFatalError(context string, err error) {
 	if err == nil {
 		return
+	} else if strings.HasPrefix(err.Error(), context+": ") {
+		fmt.Fprintln(os.Stderr, err)
+	} else {
+		fmt.Fprintf(os.Stderr, "%s: %s\n", context, err)
 	}
-	fmt.Fprintf(os.Stderr, "%s: %s\n", context, err)
 	os.Exit(1)
 }
 

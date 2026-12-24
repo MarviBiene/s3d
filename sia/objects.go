@@ -24,6 +24,8 @@ import (
 	"go.uber.org/zap"
 )
 
+var errUploadVanished = errors.New("pending upload file vanished")
+
 // addDiskUsage records size bytes of disk usage. When a limit is configured it
 // reserves the space against that limit, blocking until enough is available. If
 // no space frees up within the disk usage timeout it fails with ErrSlowDown so
@@ -107,6 +109,8 @@ type (
 	lockedUpload struct {
 		deleted  bool
 		refCount int
+		// size is the disk usage released with the deferred removal.
+		size int64
 	}
 
 	lockedUploadReader struct {
@@ -158,13 +162,17 @@ func (s *Sia) lockUpload(path string) func() {
 						zap.String("path", path),
 						zap.Error(err))
 				}
+				s.releaseDiskUsage(lu.size)
 			}
 		}
 	}
 }
 
-func (s *Sia) openUpload(bucket s3.BucketID, name, versionID string, filename *string, multipart bool, r *s3.ObjectRange) (_ io.ReadCloser, err error) {
-	if filename == nil {
+// openUpload opens the pending upload file, or the part files of a pending
+// multipart object, for reading. A multipart object without parts is reported
+// as [os.ErrNotExist].
+func (s *Sia) openUpload(filename *string, multipart bool, parts []objects.Part, r *s3.ObjectRange) (_ io.ReadCloser, err error) {
+	if filename == nil || (multipart && len(parts) == 0) {
 		return nil, os.ErrNotExist
 	}
 	uploadPath := filepath.Join(s.uploadDir(), *filename)
@@ -183,10 +191,6 @@ func (s *Sia) openUpload(bucket s3.BucketID, name, versionID string, filename *s
 	var reader io.Reader
 	var closer io.Closer
 	if multipart {
-		parts, err := s.store.ObjectPartsByName(bucket, name, versionID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to get object parts: %w", err)
-		}
 		r, err := objects.NewReader(uploadPath, parts, offset)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create multipart reader: %w", err)
@@ -216,23 +220,31 @@ func (s *Sia) openUpload(bucket s3.BucketID, name, versionID string, filename *s
 	return &lockedUploadReader{Reader: reader, c: closer, unlock: unlock}, nil
 }
 
-func (s *Sia) removeUpload(path string) error {
+// removeUpload removes the upload at path, deferring the removal until the last
+// reader releases it. It reports whether the removal was deferred, in which case
+// size is released with it.
+func (s *Sia) removeUpload(path string, size int64) (deferred bool, _ error) {
 	s.lockedUploadsMu.Lock()
 	if lu, ok := s.lockedUploads[path]; ok {
 		lu.deleted = true
+		lu.size += size
 		s.lockedUploadsMu.Unlock()
-		return nil
+		return true, nil
 	}
 	s.lockedUploadsMu.Unlock()
 
-	return os.RemoveAll(path)
+	return false, os.RemoveAll(path)
 }
 
 func (s *Sia) cleanupOrphan(path string, size int64) {
-	if err := s.removeUpload(path); err != nil {
+	deferred, err := s.removeUpload(path, size)
+	if err != nil {
 		s.logger.Warn("failed to remove orphaned upload file",
 			zap.String("path", path),
 			zap.Error(err))
+	}
+	if deferred {
+		size = 0 // the removal releases the bytes when it runs
 	}
 	s.releaseDiskUsage(size)
 }
@@ -277,15 +289,19 @@ func (s *Sia) DeleteObject(ctx context.Context, bucket s3.BucketID, object s3.Ob
 func (s *Sia) DeleteObjects(ctx context.Context, bucket s3.BucketID, objects []s3.ObjectID, opts s3.DeleteObjectOptions) (*s3.ObjectsDeleteResult, error) {
 	var result s3.ObjectsDeleteResult
 
-	for _, obj := range objects {
-		versionID, isDeleteMarker, orphan, err := s.store.DeleteObject(bucket, obj, opts.BypassGovernanceRetention)
-		if err == nil {
-			s.cleanupOrphanFile(orphan)
+	results, err := s.store.DeleteObjects(bucket, objects, opts.BypassGovernanceRetention)
+	if err != nil {
+		return nil, err
+	}
+	for i, obj := range objects {
+		res := results[i]
+		if res.Err == nil {
+			s.cleanupOrphanFile(res.Orphan)
 		}
 
-		if err != nil && !errors.Is(err, s3errs.ErrNoSuchKey) {
+		if res.Err != nil && !errors.Is(res.Err, s3errs.ErrNoSuchKey) {
 			var s3err s3errs.Error
-			if !errors.As(err, &s3err) {
+			if !errors.As(res.Err, &s3err) {
 				s3err = s3errs.ErrInternalError
 			}
 			failed := s3.ErrorResult{
@@ -302,15 +318,20 @@ func (s *Sia) DeleteObjects(ctx context.Context, bucket s3.BucketID, objects []s
 
 		deleted := s3.DeletedObject{Key: obj.Key}
 		if obj.VersionID != nil {
-			deleted.VersionID = versionID
+			deleted.VersionID = res.VersionID
 		}
-		if isDeleteMarker {
+		if res.IsDeleteMarker {
 			deleted.DeleteMarker = true
-			deleted.DeleteMarkerVersionID = versionID
+			deleted.DeleteMarkerVersionID = res.VersionID
 		}
 		result.Deleted = append(result.Deleted, deleted)
 	}
 	return &result, nil
+}
+
+// ValidVersionID implements [s3.VersionIDValidator].
+func (s *Sia) ValidVersionID(id string) bool {
+	return s.store.ValidVersionID(id)
 }
 
 // GetObject retrieves the object with the given key from the specified
@@ -321,6 +342,14 @@ func (s *Sia) GetObject(ctx context.Context, bucket s3.BucketID, object string, 
 	return s.headOrGetObject(ctx, bucket, object, version, rnge, partNumber, false)
 }
 
+// GetObjectAttributes retrieves the attributes of the object with the given key
+// from the specified bucket, along with a page of its parts when it was uploaded
+// in parts. version selects a specific version, or the current version when
+// unspecified.
+func (s *Sia) GetObjectAttributes(ctx context.Context, bucket s3.BucketID, object string, version s3.VersionRequest, page *s3.ListPartsPage) (*s3.ObjectAttributes, error) {
+	return s.store.ObjectAttributes(bucket, object, version, page)
+}
+
 // HeadObject is like GetObject but only retrieves the metadata of the
 // object and returns an empty body.
 func (s *Sia) HeadObject(ctx context.Context, bucket s3.BucketID, object string, version s3.VersionRequest, rnge *s3.ObjectRangeRequest, partNumber *int32) (*s3.Object, error) {
@@ -328,7 +357,17 @@ func (s *Sia) HeadObject(ctx context.Context, bucket s3.BucketID, object string,
 }
 
 func (s *Sia) headOrGetObject(ctx context.Context, bucket s3.BucketID, object string, version s3.VersionRequest, requestedRange *s3.ObjectRangeRequest, partNumber *int32, head bool) (*s3.Object, error) {
-	obj, err := s.store.GetObject(bucket, object, version, partNumber)
+	resp, err := s.readObject(ctx, bucket, object, version, requestedRange, partNumber, head)
+	if errors.Is(err, errUploadVanished) {
+		resp, err = s.readObject(ctx, bucket, object, version, requestedRange, partNumber, head)
+	}
+	return resp, err
+}
+
+// readObject resolves an object into a response. An upload file that left disk
+// after the metadata read is reported as errUploadVanished.
+func (s *Sia) readObject(ctx context.Context, bucket s3.BucketID, object string, version s3.VersionRequest, requestedRange *s3.ObjectRangeRequest, partNumber *int32, head bool) (*s3.Object, error) {
+	obj, err := s.store.GetObjectWithTags(bucket, object, version, partNumber)
 	if err != nil {
 		return nil, err
 	}
@@ -341,6 +380,7 @@ func (s *Sia) headOrGetObject(ctx context.Context, bucket s3.BucketID, object st
 		Versioned:      obj.Versioned,
 		IsDeleteMarker: obj.IsDeleteMarker,
 		ObjectLock:     obj.ObjectLock,
+		Tags:           obj.Tags,
 	}
 	switch {
 	case obj.IsDeleteMarker:
@@ -350,6 +390,7 @@ func (s *Sia) headOrGetObject(ctx context.Context, bucket s3.BucketID, object st
 	case partNumber != nil:
 		resp.Range = &s3.ObjectRange{Start: obj.Offset, Length: obj.Length}
 		resp.Size = obj.Size
+		resp.PartChecksum = obj.PartChecksum
 		// nil for a non-multipart object, so its ETag gets no part suffix
 		if obj.PartsCount > 0 {
 			resp.PartsCount = aws.Int32(obj.PartsCount)
@@ -379,24 +420,14 @@ func (s *Sia) headOrGetObject(ctx context.Context, bucket s3.BucketID, object st
 
 	// read from disk if the object hasn't been uploaded yet
 	if obj.FileName != nil {
-		rc, err := s.openUpload(bucket, object, obj.VersionID, obj.FileName, obj.IsMultipart(), resp.Range)
+		rc, err := s.openUpload(obj.FileName, obj.IsMultipart(), obj.Parts, resp.Range)
 		if errors.Is(err, fs.ErrNotExist) {
-			// the upload loop moved the file to Sia between our GetObject
-			// and file open, re-fetch the same version to get the updated
-			// metadata and retry
-			obj, err = s.store.GetObject(bucket, object, s3.SpecificVersion(obj.VersionID), partNumber)
-			if err != nil {
-				return nil, err
-			} else if obj.FileName != nil {
-				rc, err = s.openUpload(bucket, object, obj.VersionID, obj.FileName, obj.IsMultipart(), resp.Range)
-			}
-		}
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, errUploadVanished
+		} else if err != nil {
 			return nil, fmt.Errorf("failed to open pending upload file: %w", err)
-		} else if rc != nil {
-			resp.Body = rc
-			return resp, nil
 		}
+		resp.Body = rc
+		return resp, nil
 	}
 
 	if obj.SiaObject == nil {
@@ -610,6 +641,7 @@ func (s *Sia) PutObject(ctx context.Context, bucket s3.BucketID, object string, 
 		FileName:      fileName,
 		Preconditions: opts.Preconditions,
 		ObjectLock:    opts.ObjectLock,
+		Tags:          opts.Tags,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to store object metadata: %w", err)

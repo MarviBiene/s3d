@@ -14,10 +14,27 @@ import (
 
 	"github.com/SiaFoundation/s3d/s3/auth"
 	"github.com/SiaFoundation/s3d/s3/s3errs"
-	"go.sia.tech/core/types"
 	"go.sia.tech/jape"
 	"go.uber.org/zap"
 )
+
+// VersionIDValidator is implemented by a backend that can tell a version ID
+// it could have issued from one it never could, so a malformed ID is refused
+// as S3 refuses it rather than reported as a missing version.
+type VersionIDValidator interface {
+	// ValidVersionID reports whether id has the form of a version ID the
+	// backend issues. It is never called for the null version.
+	ValidVersionID(id string) bool
+}
+
+// validVersion reports whether a requested version could exist.
+func (s *s3) validVersion(version VersionRequest) bool {
+	validator, ok := s.backend.(VersionIDValidator)
+	if !ok || !version.Specified || version.ID == "" {
+		return true
+	}
+	return validator.ValidVersionID(version.ID)
+}
 
 // Backend defines the interface for an S3 backend that data uploaded via the S3
 // API will be stored in. Bucket and object operations receive already authorized
@@ -53,6 +70,10 @@ type Backend interface {
 	//
 	// - opts.DestinationPreconditions must be evaluated against the current
 	//   version of the destination, via ObjectPreconditions.CheckWrite.
+	//
+	// - The copy's tags are opts.Tags. When opts.CopyTags is set they are the
+	//   source's tags the caller was authorized against. If the source's tags no
+	//   longer match, [ErrConditionalRequestConflict] must be returned.
 	CopyObject(ctx context.Context, srcBucket BucketID, srcObject string, srcVersion VersionRequest, dstBucket BucketID, dstObject string, opts CopyObjectOptions) (*CopyObjectResult, error)
 
 	// CreateBucket creates a new bucket owned by the user identified by the
@@ -110,10 +131,33 @@ type Backend interface {
 	// - If the requested range is not satisfiable, [ErrInvalidRange] must be
 	//   returned. You can use the 'Range' method on 'rnge' for that.
 	//
+	// - If partNumber exceeds the object's parts, a non-multipart object
+	//   having only part 1, [ErrInvalidPart] must be returned.
+	//
 	// - version unspecified returns the current version; a specified request
 	//   returns that exact version ("" is the null version, [ErrNoSuchVersion]
 	//   if absent). The result may be a delete marker (Object.IsDeleteMarker).
 	GetObject(ctx context.Context, bucket BucketID, object string, version VersionRequest, rnge *ObjectRangeRequest, partNumber *int32) (*Object, error)
+
+	// GetObjectAttributes retrieves the attributes of the object with the given
+	// key from the specified bucket, along with a page of its parts when it was
+	// uploaded in parts.
+	//
+	// - A missing bucket, a missing key and a missing version are reported
+	//   exactly as GetObject reports them.
+	//
+	// - version unspecified addresses the current version, a specified request
+	//   the exact version, where an empty ID is the null version. The result
+	//   may be a delete marker, reported by ObjectAttributes.IsDeleteMarker.
+	//
+	// - page bounds the parts reported, with ObjectAttributes.IsTruncated set
+	//   when parts beyond the page remain. A nil page reports no parts, and so
+	//   does an object without an additional checksum.
+	//
+	// - ObjectAttributes.Tags must be the tag set of the version, empty for a
+	//   delete marker. The object, its tag set and its parts are read
+	//   together, so they describe one version.
+	GetObjectAttributes(ctx context.Context, bucket BucketID, object string, version VersionRequest, page *ListPartsPage) (*ObjectAttributes, error)
 
 	// BucketAccessInfo returns the ID, owner and policy document of the bucket
 	// with the given name. It is called on every bucket request.
@@ -236,6 +280,28 @@ type Backend interface {
 	//   [ErrNoSuchUpload] must be returned.
 	ListParts(ctx context.Context, bucket BucketID, object string, uploadID UploadID, page ListPartsPage) (*ListPartsResult, error)
 
+	// GetPart reads the part a multipart upload ID and part number address,
+	// from the active upload or from the object it completed into.
+	//
+	// - If the bucket does not exist, [ErrNoSuchBucket] must be returned.
+	//
+	// - If the upload ID is not known, was aborted, was initiated before
+	//   GetPart was supported or completed with a gap in its part numbers,
+	//   [ErrNoSuchUpload] must be returned.
+	//
+	// - If the upload has no part with the given number, [ErrNoSuchPart] must
+	//   be returned.
+	GetPart(ctx context.Context, bucket BucketID, object string, uploadID UploadID, partNumber int32, rnge *ObjectRangeRequest) (*GetPartResult, error)
+
+	// HeadUpload returns the state a part read of the upload is authorized
+	// against, so a caller can authorize the read before a part is resolved.
+	//
+	// - If the bucket does not exist, [ErrNoSuchBucket] must be returned.
+	//
+	// - If the upload ID is not addressable, as for GetPart,
+	//   [ErrNoSuchUpload] must be returned.
+	HeadUpload(ctx context.Context, bucket BucketID, object string, uploadID UploadID) (*UploadState, error)
+
 	// CompleteMultipartUpload completes a multipart upload by assembling the
 	// previously uploaded parts into the final object.
 	//
@@ -247,9 +313,9 @@ type Backend interface {
 	//
 	// - If the last part is below the minimum size, [ErrEntityTooSmall] must be returned.
 	//
-	// - preconditions must be evaluated against the current version of the
+	// - opts.Preconditions must be evaluated against the current version of the
 	//   object, via ObjectPreconditions.CheckWrite.
-	CompleteMultipartUpload(ctx context.Context, bucket BucketID, object string, uploadID UploadID, parts []CompleteMultipartPart, preconditions ObjectPreconditions) (*CompleteMultipartUploadResult, error)
+	CompleteMultipartUpload(ctx context.Context, bucket BucketID, object string, uploadID UploadID, parts []CompleteMultipartPart, opts CompleteMultipartUploadOptions) (*CompleteMultipartUploadResult, error)
 
 	// PutBucketLifecycleConfiguration sets the lifecycle configuration for the
 	// specified bucket, replacing any existing configuration.
@@ -373,46 +439,69 @@ type Backend interface {
 	//   [ErrNoSuchVersion] must be returned.
 	GetObjectLegalHold(ctx context.Context, bucket BucketID, object string, version VersionRequest) (string, error)
 
+	// PutBucketTagging replaces the tag set of the specified bucket. An empty
+	// set removes the tags.
+	//
+	// - If the bucket does not exist, [ErrNoSuchBucket] must be returned.
+	PutBucketTagging(ctx context.Context, bucket BucketID, tags TagSet) error
+
+	// GetBucketTagging returns the tag set of the specified bucket.
+	//
+	// - If the bucket does not exist, [ErrNoSuchBucket] must be returned.
+	//
+	// - If the bucket has no tags, [ErrNoSuchTagSet] must be returned.
+	GetBucketTagging(ctx context.Context, bucket BucketID) (TagSet, error)
+
+	// DeleteBucketTagging removes the tag set of the specified bucket.
+	//
+	// - If the bucket does not exist, [ErrNoSuchBucket] must be returned.
+	DeleteBucketTagging(ctx context.Context, bucket BucketID) error
+
+	// PutObjectTagging replaces the tag set of the addressed version. An empty
+	// set removes the tags. It creates no version and changes neither the
+	// version's last-modified time nor its lock.
+	//
+	// - If the bucket does not exist, [ErrNoSuchBucket] must be returned.
+	//
+	// - If the object or version does not exist, [ErrNoSuchKey] or
+	//   [ErrNoSuchVersion] must be returned.
+	//
+	// - If the current version is a delete marker, [ErrNoSuchKey] must be
+	//   returned; if an addressed version is one, [ErrMethodNotAllowed].
+	PutObjectTagging(ctx context.Context, bucket BucketID, object string, version VersionRequest, tags TagSet) (*ObjectTaggingResult, error)
+
+	// GetObjectTagging returns the tag set of the addressed version, with the
+	// version addressed explicitly so a later call acts on the same one.
+	//
+	// - If the bucket does not exist, [ErrNoSuchBucket] must be returned.
+	//
+	// - If the object or version does not exist, [ErrNoSuchKey] or
+	//   [ErrNoSuchVersion] must be returned.
+	//
+	// - If the current version is a delete marker, [ErrNoSuchKey] must be
+	//   returned; if an addressed version is one, [ErrMethodNotAllowed].
+	GetObjectTagging(ctx context.Context, bucket BucketID, object string, version VersionRequest) (ObjectTagging, error)
+
+	// DeleteObjectTagging removes the tag set of the addressed version.
+	//
+	// - If the bucket does not exist, [ErrNoSuchBucket] must be returned.
+	//
+	// - If the object or version does not exist, [ErrNoSuchKey] or
+	//   [ErrNoSuchVersion] must be returned.
+	//
+	// - If the current version is a delete marker, [ErrNoSuchKey] must be
+	//   returned; if an addressed version is one, [ErrMethodNotAllowed].
+	DeleteObjectTagging(ctx context.Context, bucket BucketID, object string, version VersionRequest) (*ObjectTaggingResult, error)
+
 	// ListObjectVersions lists all versions (including delete markers) of the
 	// objects in the specified bucket.
 	//
 	// - If the bucket does not exist, [ErrNoSuchBucket] must be returned.
 	ListObjectVersions(ctx context.Context, bucket BucketID, prefix Prefix, page ListObjectVersionsPage) (*ObjectVersionsListResult, error)
-
-	// UploadStats returns statistics about the background upload pipeline.
-	UploadStats(ctx context.Context) (UploadStats, error)
-
-	// RepackPreview calculates slab waste and a safe repack plan without
-	// changing live object metadata.
-	RepackPreview(ctx context.Context, opts RepackOptions) (RepackPreview, error)
-	// RepackStatus reports the current or most recent background repack job.
-	RepackStatus(ctx context.Context) (RepackStatus, error)
-	// StartRepack starts a background slab repack using the supplied limits.
-	StartRepack(ctx context.Context, opts RepackOptions) (RepackStatus, error)
-	// CancelRepack requests cancellation of the active slab repack.
-	CancelRepack(ctx context.Context) (RepackStatus, error)
-
-	// FlushObjects uploads all pending objects to Sia regardless of padding,
-	// rather than waiting for the background pipeline to batch them into
-	// efficiently packed slabs. It blocks until the uploads complete.
-	FlushObjects(ctx context.Context) error
-
-	// CreateSnapshot backs up the database, uploads it to Sia as a tagged
-	// snapshot object, and records the object ID.
-	CreateSnapshot(ctx context.Context) (Snapshot, error)
-
-	// ListSnapshots returns the recorded database snapshots and whether the
-	// last metadata sync drained the network's event stream.
-	ListSnapshots(ctx context.Context) (SnapshotList, error)
-
-	// DeleteSnapshot unpins a snapshot's Sia object from the network and
-	// removes its record, releasing the orphaned objects it was withholding.
-	//
-	// - If no such snapshot exists, [ErrSnapshotNotFound] must be returned.
-	DeleteSnapshot(ctx context.Context, objectID types.Hash256) error
 }
 
 type s3 struct {
+	admin             AdminBackend
 	backend           Backend
 	hostBucketBases   []string
 	logger            *zap.Logger
@@ -525,35 +614,40 @@ func corsMiddleware(handler http.Handler) http.Handler {
 }
 
 // NewAdmin creates an HTTP handler that serves the admin API using the provided
-// backend. It exposes /prometheus, which serves the background upload stats as
-// Prometheus metrics, /stats/uploads, which serves the same stats as JSON,
-// /objects/flush, which uploads all pending objects regardless of padding,
-// and /snapshots and /snapshots/:objectID, which create, list, and delete
-// database snapshots uploaded to Sia.
-func NewAdmin(b Backend, opts ...Option) http.Handler {
+// backend.
+func NewAdmin(b AdminBackend, opts ...Option) http.Handler {
 	s3 := &s3{
-		backend: b,
-		logger:  zap.NewNop(),
+		admin:  b,
+		logger: zap.NewNop(),
 	}
 	for _, opt := range opts {
 		opt(s3)
 	}
 
 	return jape.Mux(map[string]jape.Handler{
-		"GET /prometheus":                    s3.handlePrometheus,
-		"GET /stats/uploads":                 s3.handleGetUploadStats,
-		"GET /diagnostics/uploads":           s3.handleUploadDiagnosticsPage,
-		"GET /diagnostics/uploads/data":      s3.handleUploadDiagnosticsData,
-		"POST /diagnostics/uploads/reset":    s3.handleResetUploadDiagnostics,
-		"GET /repack":                        s3.handleRepackPage,
-		"GET /repack/preview":         s3.handleRepackPreview,
-		"GET /repack/status":          s3.handleRepackStatus,
-		"POST /repack/start":          s3.handleStartRepack,
-		"POST /repack/cancel":         s3.handleCancelRepack,
-		"POST /objects/flush":         s3.handleFlushObjects,
-		"POST /snapshots":             s3.handleCreateSnapshot,
-		"GET /snapshots":              s3.handleListSnapshots,
-		"DELETE /snapshots/:objectID": s3.handleDeleteSnapshot,
+		"GET /prometheus":                 s3.handlePrometheus,
+		"GET /stats/uploads":              s3.handleGetUploadStats,
+		"GET /diagnostics/uploads":        s3.handleUploadDiagnosticsPage,
+		"GET /diagnostics/uploads/data":   s3.handleUploadDiagnosticsData,
+		"POST /diagnostics/uploads/reset": s3.handleResetUploadDiagnostics,
+		"GET /repack":                     s3.handleRepackPage,
+		"GET /repack/preview":             s3.handleRepackPreview,
+		"GET /repack/status":              s3.handleRepackStatus,
+		"POST /repack/start":              s3.handleStartRepack,
+		"POST /repack/cancel":             s3.handleCancelRepack,
+		"POST /objects/flush":             s3.handleFlushObjects,
+		"POST /snapshots":                 s3.handleCreateSnapshot,
+		"GET /snapshots":                  s3.handleListSnapshots,
+		"DELETE /snapshots/:objectID":     s3.handleDeleteSnapshot,
+		"GET /settings/snapshots":         s3.handleGetSnapshotSchedule,
+		"PUT /settings/snapshots":         s3.handleUpdateSnapshotSchedule,
+		"DELETE /settings/snapshots":      s3.handleDeleteSnapshotSchedule,
+		"GET /users":                      s3.handleListUsers,
+		"POST /users":                     s3.handleCreateUser,
+		"DELETE /users/:name":             s3.handleDeleteUser,
+		"GET /keys":                       s3.handleListAccessKeys,
+		"POST /keys":                      s3.handleCreateAccessKey,
+		"DELETE /keys/:accessKeyID":       s3.handleDeleteAccessKey,
 	})
 }
 
@@ -685,8 +779,14 @@ func (s *s3) routeBase(w http.ResponseWriter, r *http.Request, caller *auth.Call
 		// is not told how to correct it
 		err = s3errs.ErrAccessDenied
 	} else if err == nil {
+		if op.reportsRegion {
+			w.Header().Set(HeaderBucketRegion, s.bucketRegion())
+		}
 		var access *bucketAccess
 		access, err = s.authorize(r, caller, bucket, object, op)
+		if err == nil && object != "" && !s.validVersion(VersionFromQuery(r.URL.Query()["versionId"])) {
+			err = s3errs.ErrInvalidArgumentVersionID
+		}
 		if err == nil {
 			err = op.serve(w, r, access)
 		}
@@ -712,7 +812,9 @@ var errServiceRootMethod = errors.New("method not allowed on the service root")
 // left to the handler, so it runs after authorization.
 func (s *s3) route(r *http.Request, bucket, object string) (operation, error) {
 	query := r.URL.Query()
-	if uploadID := query.Get("uploadId"); uploadID != "" {
+	if _, ok := query["part"]; ok && object != "" && r.Method == http.MethodGet {
+		return s.routeGetPart(object)
+	} else if uploadID := query.Get("uploadId"); uploadID != "" {
 		return s.routeMultipartUpload(r, object, uploadID)
 	} else if _, ok := query["uploads"]; ok {
 		return s.routeMultipartUploadBase(r, bucket, object)
@@ -724,6 +826,10 @@ func (s *s3) route(r *http.Request, bucket, object string) (operation, error) {
 		return s.routeObjectRetention(r, object, VersionFromQuery(query["versionId"]))
 	} else if _, ok := query["legal-hold"]; ok {
 		return s.routeObjectLegalHold(r, object, VersionFromQuery(query["versionId"]))
+	} else if _, ok := query["tagging"]; ok && object != "" {
+		return s.routeObjectTagging(r, object, VersionFromQuery(query["versionId"]))
+	} else if _, ok := query["attributes"]; ok {
+		return s.routeObjectAttributes(r, object, VersionFromQuery(query["versionId"]))
 	} else if version := VersionFromQuery(query["versionId"]); version.Specified {
 		return s.routeObjectVersion(r, object, version)
 	} else if bucket != "" && object != "" {

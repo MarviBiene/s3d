@@ -39,6 +39,8 @@ type bucketAccess struct {
 	isOwner        bool          // false for an anonymous caller
 	requestContext policyContext // nil when the policy has no statements
 	request        *http.Request
+	// headerTagConditions is copied from the routed [operation]
+	headerTagConditions bool
 }
 
 // operation is a routed request: the action it requires and the handler that
@@ -49,13 +51,28 @@ type operation struct {
 	// each object named in the body, so it is not given an action.
 	multiObjectDelete bool
 	// bodyConditions marks an action whose condition keys are read from the
-	// body, so its handler checks the action once it has read the body.
+	// body or a copy's source, so its handler checks the action once it has
+	// read them.
 	bodyConditions bool
+	// existingTagConditions marks an action whose condition keys include the
+	// existing tags of the addressed version, so its handler checks the
+	// action, against those tags when a statement naming the action reads
+	// them.
+	existingTagConditions bool
+	// headerTagConditions marks a request whose X-Amz-Tagging tags are
+	// condition keys of its action.
+	headerTagConditions bool
+	// partRead marks a GetPart request. Its action depends on the state of the
+	// upload, so its handler checks the action once the upload is resolved.
+	partRead bool
 	// formAuth marks a POST Object request, which authenticates through its
 	// form fields. Its handler authorizes the caller once it has verified
 	// them, so it is not given an action.
 	formAuth bool
-	serve    func(http.ResponseWriter, *http.Request, *bucketAccess) error
+	// reportsRegion marks a HeadBucket request, which names the bucket's
+	// region even when the caller is refused.
+	reportsRegion bool
+	serve         func(http.ResponseWriter, *http.Request, *bucketAccess) error
 }
 
 // authorize resolves the caller's access to bucket and requires op's action on
@@ -80,14 +97,29 @@ func (s *s3) authorize(r *http.Request, caller *auth.Caller, bucket, object stri
 	if err != nil {
 		return nil, err
 	}
+	access.headerTagConditions = op.headerTagConditions
 	switch {
 	case op.multiObjectDelete:
 		// the keys and version IDs are only known once the body is read, so
 		// deleteObjects checks every key, including explicit denies
 		err = access.assertAnyAllowedInBucket(actionDeleteObject, actionDeleteObjectVersion)
-	case op.bodyConditions:
-		// the handler checks the action once the body supplies its keys
+	case op.bodyConditions, op.existingTagConditions:
+		// the handler checks the action once the body, copy source or
+		// addressed version supplies its keys
 		err = access.assertAnyAllowedInBucket(op.action)
+	case op.partRead:
+		// a presigned URL carries the owner hoisted into its query in lower case
+		for _, owner := range slices.Concat(r.Header.Values("X-Amz-Expected-Bucket-Owner"), r.URL.Query()["x-amz-expected-bucket-owner"]) {
+			if owner != access.owner.ID {
+				return nil, s3errs.ErrAccessDenied
+			}
+		}
+		err = access.assertAnyAllowedInBucket(actionGetObject, actionGetObjectVersion)
+	case isObjectAction(op.action) && access.usesExistingTags(op.action):
+		// the handler checks the read against the existing tags of the
+		// version it looks up, so only a read no existing tags could allow
+		// is denied here
+		err = access.assertObjectCouldBeAllowed(op.action, object)
 	case isObjectAction(op.action):
 		err = access.assertObjectAllowed(op.action, object)
 	default:
@@ -136,20 +168,43 @@ func (s *s3) bucketAccess(r *http.Request, caller *auth.Caller, bucket string) (
 	return access, nil
 }
 
-// authorizeCopySource checks that the caller may read srcVersion of srcObject,
-// reusing dst's access for a same-bucket copy.
-func (s *s3) authorizeCopySource(r *http.Request, dst *bucketAccess, srcBucket, srcObject string, srcVersion VersionRequest) (*bucketAccess, error) {
+// copySource is a copy's source version, addressed explicitly so the backend
+// copies the version the caller was authorized to read.
+type copySource struct {
+	access  *bucketAccess
+	version VersionRequest
+	tags    TagSet
+}
+
+// authorizeCopySource looks up srcVersion of srcObject and checks that the
+// caller may read it, reusing dst's access for a same-bucket copy. A copy that
+// keeps the source's tag set also needs s3:GetObjectTagging on the source.
+func (s *s3) authorizeCopySource(r *http.Request, dst *bucketAccess, srcBucket, srcObject string, srcVersion VersionRequest, copyTags bool) (copySource, error) {
+	if !s.validVersion(srcVersion) {
+		return copySource{}, s3errs.ErrInvalidRequestCopySourceVersion
+	}
 	src := dst
 	if srcBucket != dst.bucket {
 		var err error
 		if src, err = s.bucketAccess(r, dst.caller, srcBucket); err != nil {
-			return nil, err
+			return copySource{}, err
 		}
 	}
-	if err := src.assertVersionAllowed(readAction(srcVersion), srcObject, srcVersion, nil); err != nil {
-		return nil, err
+	tagging, err := s.authorizeVersion(r, src, readAction(srcVersion), srcObject, srcVersion, nil)
+	if isMissingOrDeleteMarker(err) {
+		if errors.Is(err, s3errs.ErrMethodNotAllowed) {
+			// an addressed delete marker cannot be copied
+			err = s3errs.ErrInvalidRequest
+		}
+		return copySource{}, src.hideMissing(CopySourceError{Err: err}, srcObject)
+	} else if err != nil {
+		return copySource{}, err
+	} else if copyTags && len(tagging.Tags) > 0 {
+		if err := src.assertVersionAllowed(versionedAction(srcVersion, actionGetObjectTagging, actionGetObjectVersionTagging), srcObject, srcVersion, tagging.Tags, nil); err != nil {
+			return copySource{}, err
+		}
 	}
-	return src, nil
+	return copySource{access: src, version: tagging.Version, tags: tagging.Tags}, nil
 }
 
 // assertAuth returns the access key ID of a signed caller, or ErrAccessDenied
@@ -189,7 +244,30 @@ func (a *bucketAccess) assertBucketAllowed(action string) error {
 // assertObjectAllowed checks that the caller may perform action on an object
 // in the bucket.
 func (a *bucketAccess) assertObjectAllowed(action, object string) error {
-	return a.assertAllowed(action, objectARN(a.bucket, object))
+	return a.assertObjectContextAllowed(action, object, nil)
+}
+
+// assertObjectContextAllowed is [bucketAccess.assertObjectAllowed] with extra
+// context keys, such as the existing tags of the version in the URL.
+func (a *bucketAccess) assertObjectContextAllowed(action, object string, extra policyContext) error {
+	requestContext, err := a.actionPolicyContext(action)
+	if err != nil {
+		return err
+	}
+	return a.check(requestContext.merge(extra), action, objectARN(a.bucket, object))
+}
+
+// assertObjectCouldBeAllowed is [bucketAccess.assertObjectAllowed] for an
+// action whose existing tag conditions wait for the handler to look the version
+// up. It denies up front a request that no existing tags could allow.
+func (a *bucketAccess) assertObjectCouldBeAllowed(action, object string) error {
+	requestContext, err := a.actionPolicyContext(action)
+	if err != nil {
+		return err
+	} else if !a.policy.couldAllow(a.caller, requestContext, a.isOwner, action, objectARN(a.bucket, object)) {
+		return s3errs.ErrAccessDenied
+	}
+	return nil
 }
 
 // assertAnyAllowedInBucket denies a request up front when no statement could
@@ -206,13 +284,15 @@ func (a *bucketAccess) assertAnyAllowedInBucket(actions ...string) error {
 	return s3errs.ErrAccessDenied
 }
 
-// assertVersionAllowed supplies a version and extra context keys independently
-// of the URL, for copy sources and individual keys in a multi-delete request.
-func (a *bucketAccess) assertVersionAllowed(action, object string, version VersionRequest, extra policyContext) error {
+// assertVersionAllowed checks that the caller may perform action on a version
+// of object with the given existing tags. It supplies the version and extra
+// context keys independently of the URL, for copy sources, tagging and
+// individual keys in a multi-delete request.
+func (a *bucketAccess) assertVersionAllowed(action, object string, version VersionRequest, existing TagSet, extra policyContext) error {
 	if version.Specified {
 		extra = extra.merge(policyContext{"s3:versionid": {FormatVersion(version.ID)}})
 	}
-	return a.check(a.requestContext.merge(extra), action, objectARN(a.bucket, object))
+	return a.check(a.requestContext.merge(existingTagPolicyContext(existing)).merge(extra), action, objectARN(a.bucket, object))
 }
 
 // assertObjectLockAllowed checks that the caller may stamp lock on a new
@@ -233,11 +313,26 @@ func (a *bucketAccess) assertObjectLockAllowed(object string, lock *ObjectLockSt
 // assertLockActionAllowed checks that the caller may perform action on object
 // to apply lock.
 func (a *bucketAccess) assertLockActionAllowed(action, object string, lock *ObjectLockState) error {
-	requestContext, err := a.actionPolicyContext(action)
-	if err != nil {
+	return a.assertObjectContextAllowed(action, object, objectLockPolicyContext(lock))
+}
+
+// assertRequestTagsAllowed checks that the caller may stamp tags on a new
+// version of object. The overwritten version's tags are not evaluated.
+func (a *bucketAccess) assertRequestTagsAllowed(object string, tags TagSet) error {
+	if len(tags) == 0 {
+		return nil
+	}
+	return a.check(a.requestContext.merge(requestTagPolicyContext(tags)), actionPutObjectTagging, objectARN(a.bucket, object))
+}
+
+// assertWriteAllowed checks that the caller may write a new version of object
+// with tags, for the writes [s3.authorize] leaves to their handlers: copies,
+// whose tags may be their source's, and POST forms.
+func (a *bucketAccess) assertWriteAllowed(object string, tags TagSet) error {
+	if err := a.assertObjectContextAllowed(actionPutObject, object, requestTagPolicyContext(tags)); err != nil {
 		return err
 	}
-	return a.check(requestContext.merge(objectLockPolicyContext(lock)), action, objectARN(a.bucket, object))
+	return a.assertRequestTagsAllowed(object, tags)
 }
 
 // visibleObjectLock returns the part of a version's lock state the caller may
@@ -290,6 +385,19 @@ func (a *bucketAccess) assertListAllowed(object string) error {
 		"s3:max-keys": {strconv.Itoa(DefaultMaxBucketKeys)},
 	})
 	return a.check(requestContext, actionListBucket, bucketARN(a.bucket))
+}
+
+// hideMissingUpload is [bucketAccess.hideMissing] for a missing upload,
+// which only a caller that some existing tags could allow to read the key is
+// told about. An upload ID is unguessable, so a read of the key gates it rather
+// than a listing of the bucket.
+func (a *bucketAccess) hideMissingUpload(err error, object string) error {
+	if errors.Is(err, s3errs.ErrNoSuchUpload) {
+		if a.assertObjectCouldBeAllowed(actionGetObject, object) != nil && a.assertObjectCouldBeAllowed(actionGetObjectVersion, object) != nil {
+			return s3errs.ErrAccessDenied
+		}
+	}
+	return err
 }
 
 // hideMissingSource is [bucketAccess.hideMissing] for errors the backend

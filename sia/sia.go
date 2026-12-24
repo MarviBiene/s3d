@@ -44,6 +44,14 @@ const (
 	// deleting state before we effectively delete it.
 	snapshotConfirmDelay = time.Hour
 
+	// scheduledSnapshotPruneInterval is the interval at which the scheduled
+	// snapshot loop applies retention.
+	scheduledSnapshotPruneInterval = time.Hour
+
+	// scheduledSnapshotRetryDelay is how long the scheduled snapshot loop
+	// waits after a failed attempt before trying again.
+	scheduledSnapshotRetryDelay = time.Hour
+
 	// defaultLifecycleLoopInterval is the default interval at which the
 	// background lifecycle loop runs.
 	defaultLifecycleLoopInterval = time.Hour
@@ -62,22 +70,6 @@ const (
 	// TmpDirectory is the directory name used for temporary files, e.g.
 	// database snapshots awaiting upload. It is cleared on startup.
 	TmpDirectory = "tmp"
-)
-
-var (
-	// ErrUserAlreadyExists is returned when creating a user that already exists.
-	ErrUserAlreadyExists = errors.New("user already exists")
-
-	// ErrReservedUserName is returned when creating a user whose name bucket
-	// policies use for anonymous callers.
-	ErrReservedUserName = errors.New("user name is reserved")
-
-	// ErrUserNotFound is returned when a user does not exist.
-	ErrUserNotFound = errors.New("user not found")
-
-	// ErrAccessKeyAlreadyExists is returned when creating an access key that
-	// already exists.
-	ErrAccessKeyAlreadyExists = errors.New("access key already exists")
 )
 
 // Option is a configuration option for the S3 API handler.
@@ -102,6 +94,13 @@ func WithUploadWaste(pct float64) Option {
 func WithUploadDisabled() Option {
 	return func(s *Sia) {
 		s.uploadDisabled = true
+	}
+}
+
+// WithSnapshotsDisabled disables the background snapshots loop.
+func WithSnapshotsDisabled() Option {
+	return func(s *Sia) {
+		s.snapshotsDisabled = true
 	}
 }
 
@@ -168,7 +167,7 @@ func WithUploadDiagnostics(diagnostics *SDKUploadDiagnostics) Option {
 	}
 }
 
-// Sia implements the s3.Backend interface for storing data on Sia.
+// Sia implements the s3.Backend and s3.AdminBackend interfaces for storing data on Sia.
 type Sia struct {
 	sdk   SDK
 	store Store
@@ -195,6 +194,12 @@ type Sia struct {
 
 	lifecycleLoopInterval time.Duration
 	lifecycleDayDuration  time.Duration
+
+	snapshotMu         sync.Mutex
+	snapshotWake       chan struct{}
+	snapshotsDisabled  bool
+	snapshotRetryAt    time.Time
+	snapshotRetrySched s3.SnapshotSchedule
 
 	pinMu   sync.Mutex
 	pinWake chan struct{}
@@ -226,6 +231,7 @@ type SDK interface {
 	Download(ctx context.Context, obj *sdk.Object, rnge *s3.ObjectRange) (io.ReadCloser, error)
 	Object(ctx context.Context, id types.Hash256) (*sdk.Object, error)
 	ObjectEvents(ctx context.Context, cursor slabs.Cursor, limit int) ([]sdk.ObjectEvent, error)
+	ObjectEventSummaries(ctx context.Context, cursor slabs.Cursor, limit int) ([]sdk.ObjectEventSummary, error)
 	OptimalDataSize(ctx context.Context) (int64, error)
 	Upload(ctx context.Context, obj *sdk.Object, r io.Reader, opts ...sdk.UploadOption) (*sdk.Object, error)
 	UploadPacked(ctx context.Context, opts ...sdk.UploadOption) (PackedUpload, error)
@@ -235,22 +241,19 @@ type SDK interface {
 	UnsealObject(sealed sdk.SealedObject) (*sdk.Object, error)
 }
 
-// AccessKeyInfo contains metadata about an access key.
-type AccessKeyInfo struct {
-	AccessKeyID string
-	SecretKey   string
-	UserName    string
-}
-
 // Store represents the storage backend used by the Sia backend.
 type Store interface {
+	// ValidVersionID reports whether id has the form of a version ID the store
+	// issues.
+	ValidVersionID(id string) bool
+
 	// user and access key management
 	CreateUser(name string) error
 	DeleteUser(name string) error
 	ListUsers() ([]string, error)
 	CreateAccessKey(userName, accessKeyID, secretKey string) error
 	DeleteAccessKey(accessKeyID string) error
-	ListAccessKeys(userName *string) ([]AccessKeyInfo, error)
+	ListAccessKeys(userName *string) ([]s3.AccessKeyMetadata, error)
 	LoadSecret(accessKeyID string) (secret, userName string, err error)
 
 	AllFilenames() ([]string, error)
@@ -258,7 +261,9 @@ type Store interface {
 	CreateBucket(accessKeyID, name string, objectLock bool) error
 	DeleteBucket(bucket s3.BucketID) error
 	DeleteObject(bucket s3.BucketID, objectID s3.ObjectID, bypass bool) (string, bool, objects.OrphanedFile, error)
+	DeleteObjects(bucket s3.BucketID, objectIDs []s3.ObjectID, bypass bool) ([]objects.DeleteResult, error)
 	GetObject(bucket s3.BucketID, object string, version s3.VersionRequest, partNumber *int32) (*objects.Object, error)
+	GetObjectWithTags(bucket s3.BucketID, object string, version s3.VersionRequest, partNumber *int32) (*objects.Object, error)
 	DiskUsage() (uint64, error)
 	BucketAccessInfo(name string) (s3.BucketAccessInfo, error)
 	GetBucketVersioning(bucket s3.BucketID) (string, error)
@@ -271,11 +276,18 @@ type Store interface {
 	PutObjectRetention(bucket s3.BucketID, name string, version s3.VersionRequest, retention s3.ObjectLockState, bypass bool) error
 	PutBucketPolicy(bucket s3.BucketID, document string) error
 	DeleteBucketPolicy(bucket s3.BucketID) error
+	GetBucketTagging(bucket s3.BucketID) (s3.TagSet, error)
+	PutBucketTagging(bucket s3.BucketID, tags s3.TagSet) error
+	DeleteBucketTagging(bucket s3.BucketID) error
+	GetObjectTagging(bucket s3.BucketID, name string, version s3.VersionRequest) (s3.ObjectTagging, error)
+	PutObjectTagging(bucket s3.BucketID, name string, version s3.VersionRequest, tags s3.TagSet) (string, error)
+	DeleteObjectTagging(bucket s3.BucketID, name string, version s3.VersionRequest) (string, error)
 	ObjectsCursor() (slabs.Cursor, error)
 	SetObjectsCursor(cursor slabs.Cursor) error
 	ListBuckets(accessKeyID string) ([]s3.BucketInfo, error)
 	ListObjects(bucket s3.BucketID, prefix s3.Prefix, page s3.ListObjectsPage) (*s3.ObjectsListResult, error)
 	ListObjectVersions(bucket s3.BucketID, prefix s3.Prefix, page s3.ListObjectVersionsPage) (*s3.ObjectVersionsListResult, error)
+	ObjectAttributes(bucket s3.BucketID, name string, version s3.VersionRequest, page *s3.ListPartsPage) (*s3.ObjectAttributes, error)
 	ObjectPartsByName(bucket s3.BucketID, name, versionID string) ([]objects.Part, error)
 	ObjectsForUpload() ([]objects.ObjectForUpload, error)
 	OrphanedObjects(limit int) ([]types.Hash256, error)
@@ -289,13 +301,16 @@ type Store interface {
 	UpdateSiaObjects(siaObjects []objects.SiaObject) (int64, error)
 	RemoveOrphanedObject(objectID types.Hash256) error
 	AbortMultipartUpload(bucket s3.BucketID, name string, uploadID s3.UploadID) (int64, error)
-	AddMultipartPart(bucket s3.BucketID, name string, uploadID s3.UploadID, filename string, partNumber int, contentMD5 [16]byte, contentLength int64) (string, int64, error)
-	CreateMultipartUpload(bucket s3.BucketID, name string, uploadID s3.UploadID, meta map[string]string, lock *s3.ObjectLockState) error
-	CompleteMultipartUpload(bucket s3.BucketID, name string, uploadID s3.UploadID, contentMD5 [16]byte, contentLength int64, preconditions s3.ObjectPreconditions) (string, objects.OrphanedFile, error)
+	AddMultipartPart(bucket s3.BucketID, name string, uploadID s3.UploadID, filename string, partNumber int, contentMD5 [16]byte, contentLength int64, checksum []byte) (string, int64, error)
+	CreateMultipartUpload(bucket s3.BucketID, name string, uploadID s3.UploadID, meta map[string]string, tags s3.TagSet, lock *s3.ObjectLockState, checksum objects.MultipartChecksum) error
+	CompleteMultipartUpload(bucket s3.BucketID, name string, uploadID s3.UploadID, parts []objects.Part, checksum *s3.ObjectChecksum, preconditions s3.ObjectPreconditions) (string, objects.OrphanedFile, []objects.Part, error)
+	GetPart(bucket s3.BucketID, name string, uploadID s3.UploadID, partNumber int) (*objects.MultipartPart, error)
 	HasMultipartUpload(bucket s3.BucketID, name string, uploadID s3.UploadID) (hasParts bool, err error)
 	ListMultipartUploads(bucket s3.BucketID, prefix s3.Prefix, page s3.ListMultipartUploadsPage) (*s3.ListMultipartUploadsResult, error)
 	ListParts(bucket s3.BucketID, name string, uploadID s3.UploadID, partNumberMarker int, maxParts int64) (*s3.ListPartsResult, error)
-	MultipartParts(bucket s3.BucketID, name string, uploadID s3.UploadID) ([]objects.Part, error)
+	MultipartParts(bucket s3.BucketID, name string, uploadID s3.UploadID) (objects.MultipartChecksum, []objects.Part, error)
+	MultipartUpload(bucket s3.BucketID, name string, uploadID s3.UploadID) (*objects.MultipartUpload, error)
+	MultipartUploadChecksum(bucket s3.BucketID, name string, uploadID s3.UploadID) (objects.MultipartChecksum, error)
 	UploadStats() (s3.UploadStats, error)
 
 	RepackSnapshot() (objects.RepackSnapshot, error)
@@ -308,13 +323,15 @@ type Store interface {
 	DeleteBucketLifecycleConfiguration(bucket s3.BucketID) error
 	AllBucketLifecycleConfigurations() ([]BucketLifecycleConfiguration, error)
 	AbortMultipartUploads(bucket s3.BucketID, prefix string, before time.Time, limit int) ([]AbortedUpload, error)
-	ExpireObjects(bucket s3.BucketID, prefix string, sizeGreaterThan, sizeLessThan *int64, before time.Time, limit int) (int, []objects.OrphanedFile, error)
+	ExpireObjects(bucket s3.BucketID, prefix string, sizeGreaterThan, sizeLessThan *int64, tags s3.TagSet, before time.Time, limit int) (int, []objects.OrphanedFile, error)
+	ExpireNoncurrentVersions(bucket s3.BucketID, prefix string, sizeGreaterThan, sizeLessThan *int64, tags s3.TagSet, retain int, before time.Time, limit int) (int, []objects.OrphanedFile, error)
+	ExpireDeleteMarkers(bucket s3.BucketID, prefix string, before time.Time, limit int) (int, []objects.OrphanedFile, error)
 
 	Backup(ctx context.Context, destPath string) (int64, error)
 	DBVersion() int64
 
-	AdoptSnapshot(objectID types.Hash256, createdAt time.Time, gen, objectCount int64) (s3.Snapshot, error)
-	CreateSnapshot() (s3.Snapshot, int64, error)
+	AdoptSnapshot(objectID types.Hash256, createdAt time.Time, gen, objectCount int64, scheduled bool) (s3.Snapshot, error)
+	CreateSnapshot(scheduled bool) (s3.Snapshot, int64, error)
 	DeleteSnapshotsBySiaObject(objectID types.Hash256) (int64, error)
 	HasSnapshotObject(objectID types.Hash256) (bool, error)
 	ListSnapshots() ([]s3.Snapshot, error)
@@ -322,7 +339,10 @@ type Store interface {
 	MarkSnapshotPinning(id int64, objectID types.Hash256, objectCount int64) error
 	RollbackIncompleteSnapshots() (int64, error)
 	RollbackSnapshot(id int64) error
+	SnapshotSchedule() (s3.SnapshotSchedule, error)
 	SnapshotsForDeletion(before time.Time) ([]types.Hash256, error)
+	UpdateSnapshotSchedule(sched s3.SnapshotSchedule) error
+	UpdateSnapshotScheduleSince(sched s3.SnapshotSchedule, since time.Time) error
 }
 
 // New creates a new Sia backend instance.
@@ -348,6 +368,7 @@ func New(ctx context.Context, sdk SDK, store Store, directory string, opts ...Op
 	sia.diskUsageWake = make(chan struct{})
 	sia.pinWake = make(chan struct{}, 1)
 	sia.orphanWake = make(chan struct{}, 1)
+	sia.snapshotWake = make(chan struct{}, 1)
 	for _, opt := range opts {
 		opt(sia)
 	}
@@ -422,6 +443,7 @@ func New(ctx context.Context, sdk SDK, store Store, directory string, opts ...Op
 		launchBgLoop(sia.syncMetadataLoop),
 		launchBgLoop(sia.uploadLoop),
 		launchBgLoop(sia.lifecycleLoop),
+		launchBgLoop(sia.snapshotsLoop),
 		launchBgLoop(sia.pinLoop),
 		launchBgLoop(sia.statsLoop),
 	); err != nil {
@@ -441,7 +463,12 @@ func (s *Sia) Close() error {
 // backs up the database, uploads it gzip compressed to Sia as a tagged
 // snapshot object, pins it, and marks the record pinned. On failure the
 // snapshot is rolled back.
-func (s *Sia) CreateSnapshot(ctx context.Context) (_ s3.Snapshot, err error) {
+func (s *Sia) CreateSnapshot(ctx context.Context) (s3.Snapshot, error) {
+	return s.createSnapshot(ctx, false)
+}
+
+// createSnapshot implements CreateSnapshot with the scheduled flag.
+func (s *Sia) createSnapshot(ctx context.Context, scheduled bool) (_ s3.Snapshot, err error) {
 	// a snapshot backs up the metadata database, which stays worth capturing
 	// when an object cannot be flushed, so a failed flush is reported and the
 	// snapshot continues
@@ -461,7 +488,7 @@ func (s *Sia) CreateSnapshot(ctx context.Context) (_ s3.Snapshot, err error) {
 			zap.Int64("multipartUploads", stats.MultipartUploads))
 	}
 
-	snap, gen, err := s.store.CreateSnapshot()
+	snap, gen, err := s.store.CreateSnapshot(scheduled)
 	if err != nil {
 		return s3.Snapshot{}, fmt.Errorf("failed to create snapshot: %w", err)
 	}
@@ -512,6 +539,7 @@ func (s *Sia) CreateSnapshot(ctx context.Context) (_ s3.Snapshot, err error) {
 		Generation:  gen,
 		ObjectCount: objectCount,
 		S3DVersion:  build.Version(),
+		Scheduled:   scheduled,
 	})
 	if err != nil {
 		return s3.Snapshot{}, fmt.Errorf("failed to marshal snapshot metadata: %w", err)
@@ -601,6 +629,13 @@ func isObjectNotFound(err error) bool {
 	return err != nil && strings.Contains(err.Error(), slabs.ErrObjectNotFound.Error())
 }
 
+// isCancelled reports whether err is ctx's own cancellation rather than an
+// independent failure that coincided with it. The SDK returns the context's
+// cause for a cancelled call.
+func isCancelled(ctx context.Context, err error) bool {
+	return err != nil && ctx.Err() != nil && (errors.Is(err, ctx.Err()) || errors.Is(err, context.Cause(ctx)))
+}
+
 // wakeOrphanLoop signals the orphan loop to run without waiting for its tick.
 func (s *Sia) wakeOrphanLoop() {
 	select {
@@ -680,7 +715,9 @@ func (s *Sia) pruneSlabsLoop(ctx context.Context) {
 		start := time.Now()
 		// slabs are pinned before their object, so anything newer than
 		// pinDeadline may still belong to an upload that is retrying its pin
-		if err := s.sdk.PruneSlabs(ctx, time.Now().Add(-pinDeadline)); err != nil {
+		if err := s.sdk.PruneSlabs(ctx, time.Now().Add(-pinDeadline)); isCancelled(ctx, err) {
+			return
+		} else if err != nil {
 			s.logger.Error("failed to prune slabs", zap.Error(err))
 		} else {
 			s.logger.Info("finished pruning orphaned slabs from Sia network", zap.Duration("elapsed", time.Since(start)))
@@ -715,7 +752,9 @@ func (s *Sia) processSnapshotDeletions(ctx context.Context, now time.Time) {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := s.sdk.DeleteObject(ctx, id); err == nil {
+		if err := s.sdk.DeleteObject(ctx, id); isCancelled(ctx, err) {
+			return
+		} else if err == nil {
 			// unpinned now, a later pass or the sync loop confirms the deletion
 			s.logger.Info("unpinned snapshot object", zap.Stringer("objectID", &id))
 		} else if !isObjectNotFound(err) {
@@ -764,7 +803,9 @@ func (s *Sia) ProcessOrphans(ctx context.Context) {
 			default:
 			}
 
-			if err := s.sdk.DeleteObject(ctx, id); err != nil && !isObjectNotFound(err) {
+			if err := s.sdk.DeleteObject(ctx, id); isCancelled(ctx, err) {
+				return
+			} else if err != nil && !isObjectNotFound(err) {
 				s.logger.Error("failed to unpin object from indexer", zap.Error(err), zap.Stringer("objectID", &id))
 				return
 			}
@@ -821,7 +862,7 @@ func (s *Sia) deleteOrphanedUploads() (int, error) { //nolint:revive
 		if _, ok := lookup[entry.Name()]; !ok {
 			path := filepath.Join(s.uploadDir(), entry.Name())
 			s.logger.Warn("removing orphaned upload", zap.String("path", path))
-			if err := s.removeUpload(path); err != nil {
+			if _, err := s.removeUpload(path, 0); err != nil {
 				s.logger.Error("failed to remove orphaned upload", zap.String("path", path), zap.Error(err))
 				continue
 			}
@@ -889,7 +930,11 @@ func (s *Sia) syncBatch(ctx context.Context, cursor slabs.Cursor) (slabs.Cursor,
 	const batchSize = 100
 
 	events, err := s.sdk.ObjectEvents(ctx, cursor, batchSize)
-	if err != nil {
+	if isCancelled(ctx, err) {
+		// the sync stopped short of the end of the stream
+		s.synced.Store(false)
+		return cursor, 0, false
+	} else if err != nil {
 		s.syncFailed("failed to fetch object events", zap.Error(err))
 		return cursor, 0, false
 	}
@@ -900,6 +945,7 @@ func (s *Sia) syncBatch(ctx context.Context, cursor slabs.Cursor) (slabs.Cursor,
 		// waiting on a wake
 		if !s.synced.Swap(true) {
 			s.wakeOrphanLoop()
+			s.wakeSnapshotLoop()
 		}
 		return cursor, 0, false
 	}
@@ -924,7 +970,7 @@ func (s *Sia) syncBatch(ctx context.Context, cursor slabs.Cursor) (slabs.Cursor,
 			s.logger.Warn("skipping event with nil object", zap.Stringer("objectID", &ev.ID))
 			processed++
 			continue
-		} else if meta, ok := snapshotMetadata(ev.Object); ok {
+		} else if meta, ok := snapshotMetadata(ev.Object.Metadata()); ok {
 			if !s.handleSnapshotObject(ev.ID, meta) {
 				break
 			}
@@ -969,9 +1015,9 @@ func (s *Sia) syncBatch(ctx context.Context, cursor slabs.Cursor) (slabs.Cursor,
 
 // snapshotMetadata parses the object's metadata and reports whether it tags
 // the object as a snapshot.
-func snapshotMetadata(obj *sdk.Object) (objects.SnapshotMetadata, bool) {
+func snapshotMetadata(raw []byte) (objects.SnapshotMetadata, bool) {
 	var meta objects.SnapshotMetadata
-	if raw := obj.Metadata(); len(raw) == 0 || json.Unmarshal(raw, &meta) != nil {
+	if len(raw) == 0 || json.Unmarshal(raw, &meta) != nil {
 		return objects.SnapshotMetadata{}, false
 	}
 	return meta, meta.Type == objects.SnapshotType
@@ -1006,7 +1052,7 @@ func (s *Sia) handleSnapshotObject(objectID types.Hash256, meta objects.Snapshot
 		return true
 	}
 
-	snap, err := s.store.AdoptSnapshot(objectID, meta.CreatedAt, meta.Generation, meta.ObjectCount)
+	snap, err := s.store.AdoptSnapshot(objectID, meta.CreatedAt, meta.Generation, meta.ObjectCount, meta.Scheduled)
 	if err != nil {
 		s.syncFailed("failed to adopt snapshot object", zap.Stringer("objectID", &objectID), zap.Error(err))
 		return false

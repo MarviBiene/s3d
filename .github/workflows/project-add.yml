@@ -12,5 +12,6 @@ permissions: {} # the shared workflow authenticates with PAT_ADD_TO_PROJECT
 
 jobs:
   add-to-project:
+    if: github.repository == 'SiaFoundation/s3d'
     uses: SiaFoundation/workflows/.github/workflows/project-add.yml@95130e8c532eb275d3e359b4c4ae97083ae96c8f # master
     secrets: inherit

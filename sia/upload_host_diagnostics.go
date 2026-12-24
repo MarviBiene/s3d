@@ -313,13 +313,13 @@ func (d *SDKUploadDiagnostics) UploadDiagnostics() s3.UploadDiagnostics {
 
 	for host, record := range d.hosts {
 		stat := s3.UploadHostDiagnostic{
-			Host:        host,
-			Successes:   record.successes,
-			Failures:    record.failures,
-			RaceLosses:  record.raceLosses,
+			Host:         host,
+			Successes:    record.successes,
+			Failures:     record.failures,
+			RaceLosses:   record.raceLosses,
 			MaxSuccessMS: record.maxSuccess.Milliseconds(),
-			LastSeen:    record.lastSeen,
-			LastError:   record.lastError,
+			LastSeen:     record.lastSeen,
+			LastError:    record.lastError,
 		}
 		if record.successes > 0 {
 			stat.AvgSuccessMS = (record.successDuration / time.Duration(record.successes)).Milliseconds()

@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/SiaFoundation/s3d/sia"
 	"go.uber.org/zap"
 	"golang.org/x/term"
 	"gopkg.in/yaml.v3"
@@ -132,8 +131,6 @@ func runConfigCmd(fp string) {
 
 	setAdvancedConfig()
 
-	setAccessKeyPairs()
-
 	// write the config file
 	f, err := os.Create(fp)
 	checkFatalError("failed to create config file", err)
@@ -144,6 +141,11 @@ func runConfigCmd(fp string) {
 
 	checkFatalError("failed to encode config file", enc.Encode(cfg))
 	checkFatalError("failed to sync config file", f.Sync())
+
+	fmt.Println("")
+	fmt.Println("To create S3 access credentials, start s3d and run:")
+	fmt.Println("  s3d users create <username>")
+	fmt.Println("  s3d keys create <username>")
 }
 
 // ansiStyle wraps the output in ANSI escape codes if enabled.
@@ -171,6 +173,82 @@ func configPath() string {
 	}
 }
 
+func copyRestoreConfig(src, dir string) error {
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return err
+	} else if err := setConfigDirectory(&doc, dir); err != nil {
+		return err
+	}
+	data, err = yaml.Marshal(&doc)
+	if err != nil {
+		return err
+	}
+
+	dst := filepath.Join(dir, "s3d.yml")
+	f, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if err := errors.Join(err, f.Sync(), f.Close()); err != nil {
+		return errors.Join(err, os.Remove(dst))
+	}
+	return syncDir(dir)
+}
+
+func setConfigDirectory(doc *yaml.Node, dir string) error {
+	if len(doc.Content) == 0 {
+		return errors.New("empty config file")
+	}
+	fields := doc.Content[0]
+	if fields.ShortTag() == "!!null" {
+		*fields = yaml.Node{Kind: yaml.MappingNode}
+	} else if fields.Kind != yaml.MappingNode {
+		return errors.New("expected a YAML mapping in the config file")
+	}
+
+	for i := 0; i < len(fields.Content); i += 2 {
+		var key string
+		if err := fields.Content[i].Decode(&key); err != nil {
+			return err
+		} else if key != "directory" {
+			continue
+		}
+		value := fields.Content[i+1]
+		if value.Anchor != "" {
+			expandConfigAliases(fields, value)
+		}
+		value.SetString(dir)
+		return nil
+	}
+
+	key := &yaml.Node{Kind: yaml.ScalarNode, Value: "directory"}
+	value := new(yaml.Node)
+	value.SetString(dir)
+	fields.Content = append(fields.Content, key, value)
+	return nil
+}
+
+func expandConfigAliases(node, target *yaml.Node) {
+	if node.Alias == target {
+		node.Kind = target.Kind
+		node.Tag = target.Tag
+		node.Style = target.Style
+		node.Value = target.Value
+		node.Content = target.Content
+		node.Alias = nil
+		return
+	}
+	for _, child := range node.Content {
+		expandConfigAliases(child, target)
+	}
+}
+
 func humanList(s []string, sep string) string {
 	if len(s) == 0 {
 		return ""
@@ -193,50 +271,6 @@ func humanList(s []string, sep string) string {
 		sb.WriteString(`"`)
 	}
 	return sb.String()
-}
-
-func setAccessKeyPairs() {
-	fmt.Println("")
-	if !promptYesNo("Would you like to create an initial S3 user and access key now?") {
-		fmt.Println("")
-		fmt.Println("To create S3 access credentials later, run:")
-		fmt.Println("  s3d users create <username>")
-		fmt.Println("  s3d keys create <username>")
-		return
-	}
-
-	store, err := openStore(zap.NewNop())
-	checkFatalError("failed to open database", err)
-	defer store.Close()
-
-	var userName string
-	for {
-		userName = readInput("Enter user name")
-		if userName == "" {
-			stdoutError("User name must not be empty.")
-			continue
-		}
-		err := store.CreateUser(userName)
-		if err == nil {
-			break
-		} else if errors.Is(err, sia.ErrUserAlreadyExists) {
-			fmt.Printf("User %q already exists, reusing it.\n", userName)
-			break
-		} else if errors.Is(err, sia.ErrReservedUserName) {
-			stdoutError(fmt.Sprintf("User name %q is reserved.", userName))
-			continue
-		}
-		checkFatalError("failed to create user", err)
-	}
-
-	accessKey, secretKey := generateAccessKey()
-	checkFatalError("failed to create access key", store.CreateAccessKey(userName, accessKey, secretKey))
-
-	fmt.Println("")
-	fmt.Printf("  Access Key: %s\n", accessKey)
-	fmt.Printf("  Secret Key: %s\n", secretKey)
-	fmt.Println("")
-	fmt.Println(ansiStyle("1", "Save these credentials. The secret key will not be shown again."))
 }
 
 func setAdvancedConfig() {
@@ -284,7 +318,7 @@ func setAdvancedConfig() {
 
 func setAdminAPI() {
 	fmt.Println("")
-	fmt.Println("The admin API serves Prometheus metrics about the upload pipeline on a separate HTTP address.")
+	fmt.Println("The admin API serves Prometheus metrics about the upload pipeline and snapshots on a separate HTTP address.")
 
 	if cfg.AdminAddress == "" {
 		cfg.AdminAddress = "127.0.0.1:8001"
@@ -393,6 +427,13 @@ func setDataDirectory() {
 	dir, err := filepath.Abs(cfg.Directory)
 	checkFatalError("failed to get absolute path of data directory", err)
 
+	if os.Getenv(dataDirEnvVar) != "" {
+		cfg.Directory = dir
+		fmt.Println(ansiStyle("33", "The data directory is set to "+dir+" by "+dataDirEnvVar+" and will be saved to the config file."))
+		fmt.Println(ansiStyle("33", "A directory in the config file is ignored while that variable is set."))
+		return
+	}
+
 	fmt.Println("The data directory is where s3d will store its metadata.")
 	fmt.Println("This directory should be on a fast, reliable storage device, preferably an SSD.")
 	fmt.Println("")
@@ -408,6 +449,10 @@ func setDataDirectory() {
 		return
 	}
 	cfg.Directory = readInput("Enter data directory")
+	if cfg.Directory != "" {
+		cfg.Directory, err = filepath.Abs(cfg.Directory)
+		checkFatalError("failed to get absolute path of data directory", err)
+	}
 }
 
 // stdoutError prints an error message to stdout

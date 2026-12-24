@@ -15,6 +15,7 @@ import (
 	"github.com/SiaFoundation/s3d/s3"
 	"github.com/SiaFoundation/s3d/s3/s3errs"
 	"github.com/aws/aws-sdk-go-v2/aws"
+	service "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"go.uber.org/zap/zaptest"
 )
@@ -490,7 +491,7 @@ func TestBucketPolicyGrantsAreIndependent(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := s3Tester.PutBucketPolicy(t.Context(), bucket, statementPolicy(grant.action, grant.resource)); err != nil {
+			if err := s3Tester.PutBucketPolicy(t.Context(), bucket, statementPolicy(grant.resource, grant.action)); err != nil {
 				t.Fatal(err)
 			}
 
@@ -535,10 +536,10 @@ func TestBucketPolicyGrantsAreIndependent(t *testing.T) {
 	}
 }
 
-// statementPolicy grants action on resource to everyone.
-func statementPolicy(action, resource string) string {
+// statementPolicy grants actions on resource to everyone.
+func statementPolicy(resource string, actions ...string) string {
 	return fmt.Sprintf(`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*",
-		"Action":"%s","Resource":"arn:aws:s3:::%s"}]}`, action, resource)
+		"Action":["%s"],"Resource":"arn:aws:s3:::%s"}]}`, strings.Join(actions, `","`), resource)
 }
 
 // TestBucketPolicyListingReportsBucketOwner checks that a listing attributes
@@ -929,6 +930,255 @@ func TestBucketPolicyAnonymousWrites(t *testing.T) {
 	}
 }
 
+// TestBucketPolicyGetPart checks the actions a part read requires, which the
+// state of the upload decides.
+func TestBucketPolicyGetPart(t *testing.T) {
+	const (
+		bucket = "bucket"
+		object = "key"
+	)
+
+	s3Tester := testutil.NewTester(t, testutil.WithKeyPair(testutil.OtherOwner, testutil.OtherAccessKeyID, testutil.OtherSecretAccessKey))
+	other := s3Tester.ChangeAccessKey(t, testutil.OtherAccessKeyID, testutil.OtherSecretAccessKey)
+
+	if err := s3Tester.CreateBucket(t.Context(), bucket); err != nil {
+		t.Fatal(err)
+	}
+	allow := func(actions, resource string) string {
+		return fmt.Sprintf(`{"Effect": "Allow", "Principal": {"AWS": "arn:aws:iam::%s:root"}, "Action": [%s], "Resource": "arn:aws:s3:::%s/%s"}`, testutil.OtherOwner, actions, bucket, resource)
+	}
+	denySecret := fmt.Sprintf(`{"Effect": "Deny", "Principal": {"AWS": "arn:aws:iam::%s:root"}, "Action": "s3:GetObjectVersion", "Resource": "arn:aws:s3:::%s/*", "Condition": {"StringEquals": {"s3:ExistingObjectTag/secret": "yes"}}}`, testutil.OtherOwner, bucket)
+	grant := func(statements ...string) {
+		t.Helper()
+		policy := fmt.Sprintf(`{"Version": "2012-10-17", "Statement": [%s]}`, strings.Join(statements, ", "))
+		if err := s3Tester.PutBucketPolicy(t.Context(), bucket, policy); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	startUpload := func() (string, []types.CompletedPart) {
+		t.Helper()
+		upload, err := s3Tester.CreateMultipartUpload(t.Context(), bucket, object, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := aws.ToString(upload.UploadId)
+		part, err := s3Tester.UploadPart(t.Context(), bucket, object, id, 1, []byte(id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id, []types.CompletedPart{{ETag: part.ETag, PartNumber: aws.Int32(1)}}
+	}
+	readPart := func(id, versionID string) {
+		t.Helper()
+		res, err := other.GetPart(t.Context(), bucket, object, id, 1, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		if body, err := io.ReadAll(res.Body); err != nil {
+			t.Fatal(err)
+		} else if string(body) != id {
+			t.Fatal("unexpected", string(body))
+		} else if aws.ToString(res.VersionId) != versionID {
+			t.Fatal("unexpected", aws.ToString(res.VersionId))
+		}
+	}
+
+	// an upload completed in an unversioned bucket needs the plain read
+	nullID, parts := startUpload()
+	if _, err := s3Tester.CompleteMultipartUpload(t.Context(), bucket, object, nullID, parts); err != nil {
+		t.Fatal(err)
+	}
+	grant(allow(`"s3:GetObject"`, "*"))
+	readPart(nullID, "")
+
+	// an upload initiated in an unversioned bucket needs the plain read while
+	// it is active, even after versioning is enabled
+	enabledID, parts := startUpload()
+	if err := s3Tester.PutBucketVersioning(t.Context(), bucket, types.BucketVersioningStatusEnabled); err != nil {
+		t.Fatal(err)
+	}
+	grant(allow(`"s3:GetObject", "s3:GetIncompleteUpload"`, "*"))
+	readPart(enabledID, "")
+	version, err := s3Tester.CompleteMultipartUpload(t.Context(), bucket, object, enabledID, parts)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	upload, err := s3Tester.Client().CreateMultipartUpload(t.Context(), &service.CreateMultipartUploadInput{
+		Bucket:  aws.String(bucket),
+		Key:     aws.String(object),
+		Tagging: aws.String("secret=yes"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uploadID := aws.ToString(upload.UploadId)
+	part, err := s3Tester.UploadPart(t.Context(), bucket, object, uploadID, 1, []byte("part"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// an upload initiated in a versioned bucket needs the version read
+	grant(allow(`"s3:GetObject", "s3:GetIncompleteUpload"`, "*"))
+	_, err = other.GetPart(t.Context(), bucket, object, uploadID, 1, nil)
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+
+	// an active upload needs the incomplete upload read as well
+	grant(allow(`"s3:GetObjectVersion"`, "*"))
+	_, err = other.GetPart(t.Context(), bucket, object, uploadID, 1, nil)
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+
+	grant(allow(`"s3:GetObjectVersion", "s3:GetIncompleteUpload"`, "*"))
+	res, err := other.GetPart(t.Context(), bucket, object, uploadID, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	} else if res.MultipartUploadStatus != types.MultipartUploadStatusInProgress {
+		t.Fatal("unexpected", res.MultipartUploadStatus)
+	}
+	res.Body.Close()
+
+	// the upload's tags are the existing tags of an active read
+	grant(allow(`"s3:GetObjectVersion", "s3:GetIncompleteUpload"`, "*"), denySecret)
+	_, err = other.GetPart(t.Context(), bucket, object, uploadID, 1, nil)
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+
+	// the upload's tags are the existing tags of the incomplete upload read
+	denySecretIncomplete := fmt.Sprintf(`{"Effect": "Deny", "Principal": {"AWS": "arn:aws:iam::%s:root"}, "Action": "s3:GetIncompleteUpload", "Resource": "arn:aws:s3:::%s/*", "Condition": {"StringEquals": {"s3:ExistingObjectTag/secret": "yes"}}}`, testutil.OtherOwner, bucket)
+	grant(allow(`"s3:GetObjectVersion", "s3:GetIncompleteUpload"`, "*"), denySecretIncomplete)
+	_, err = other.GetPart(t.Context(), bucket, object, uploadID, 1, nil)
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+
+	// a caller denied the read is denied before the range is resolved, and
+	// before a part number that was never uploaded is reported
+	grant(allow(`"s3:GetObjectVersion"`, "*"))
+	_, err = other.GetPart(t.Context(), bucket, object, uploadID, 1, &s3.ObjectRangeRequest{Start: 100, End: 200})
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+	_, err = other.GetPart(t.Context(), bucket, object, uploadID, 2, nil)
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+
+	// a missing upload and an unsatisfiable range are reported to a caller
+	// that may read the key and hidden from one that may not
+	grant(allow(`"s3:GetObjectVersion", "s3:GetIncompleteUpload"`, "*"))
+	_, err = other.GetPart(t.Context(), bucket, object, s3.NewUploadID().String(), 1, nil)
+	testutil.AssertS3Error(t, s3errs.ErrNoSuchUpload, err)
+	_, err = other.GetPart(t.Context(), bucket, object, uploadID, 1, &s3.ObjectRangeRequest{Start: 100, End: 200})
+	testutil.AssertS3Error(t, s3errs.ErrInvalidRange, err)
+	grant(allow(`"s3:GetObjectVersion", "s3:GetIncompleteUpload"`, "elsewhere/*"))
+	_, err = other.GetPart(t.Context(), bucket, object, s3.NewUploadID().String(), 1, nil)
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+	_, err = other.GetPart(t.Context(), bucket, object, uploadID, 1, &s3.ObjectRangeRequest{Start: 100, End: 200})
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+
+	// the completed version needs the version read alone
+	completed, err := s3Tester.CompleteMultipartUpload(t.Context(), bucket, object, uploadID, []types.CompletedPart{{ETag: part.ETag, PartNumber: aws.Int32(1)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	versionPolicy := func(effect, versionID string) string {
+		return fmt.Sprintf(`{"Effect": %q, "Principal": {"AWS": "arn:aws:iam::%s:root"}, "Action": "s3:GetObjectVersion", "Resource": "arn:aws:s3:::%s/*", "Condition": {"StringEquals": {"s3:VersionId": %q}}}`, effect, testutil.OtherOwner, bucket, versionID)
+	}
+	// a version that became noncurrent needs the version read, whatever the
+	// bucket's versioning when its upload was initiated
+	assertVersionRead := func(id, versionID string) {
+		t.Helper()
+		grant(allow(`"s3:GetObject"`, "*"))
+		_, err := other.GetObjectVersion(t.Context(), bucket, object, aws.String(versionID))
+		testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+		_, err = other.GetPart(t.Context(), bucket, object, id, 1, nil)
+		testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+
+		grant(versionPolicy("Allow", versionID))
+		readPart(id, versionID)
+	}
+	assertVersionRead(nullID, s3.Null)
+	assertVersionRead(enabledID, aws.ToString(version.VersionId))
+
+	grant(allow(`"s3:GetObjectVersion"`, "*"))
+	res, err = other.GetPart(t.Context(), bucket, object, uploadID, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	} else if res.MultipartUploadStatus != types.MultipartUploadStatusCompleted {
+		t.Fatal("unexpected", res.MultipartUploadStatus)
+	} else if aws.ToString(res.VersionId) != aws.ToString(completed.VersionId) {
+		t.Fatal("unexpected", aws.ToString(res.VersionId))
+	}
+	res.Body.Close()
+	grant(allow(`"s3:GetObject", "s3:GetIncompleteUpload"`, "*"))
+	_, err = other.GetPart(t.Context(), bucket, object, uploadID, 1, nil)
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+
+	// the version's tags are the existing tags of a completed read
+	grant(allow(`"s3:GetObjectVersion"`, "*"), denySecret)
+	_, err = other.GetPart(t.Context(), bucket, object, uploadID, 1, nil)
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+
+	// the version the upload completed into is the one a condition on
+	// s3:VersionId matches, since the request names no version
+	grant(allow(`"s3:GetObjectVersion"`, "*"), versionPolicy("Deny", aws.ToString(completed.VersionId)))
+	_, err = other.GetPart(t.Context(), bucket, object, uploadID, 1, nil)
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+
+	grant(versionPolicy("Allow", aws.ToString(completed.VersionId)))
+	input := &service.GetPartInput{
+		Bucket:              aws.String(bucket),
+		Key:                 aws.String(object),
+		UploadId:            aws.String(uploadID),
+		PartNumber:          aws.Int32(1),
+		ExpectedBucketOwner: aws.String(testutil.OtherOwner),
+	}
+	_, err = other.Client().GetPart(t.Context(), input)
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+	input.ExpectedBucketOwner = aws.String(testutil.Owner)
+	res, err = other.Client().GetPart(t.Context(), input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	input.PartNumber = aws.Int32(2)
+	_, err = other.Client().GetPart(t.Context(), input)
+	testutil.AssertS3Error(t, s3errs.ErrNoSuchPart, err)
+
+	// a presigned URL carries the owner in its query
+	presigner := service.NewPresignClient(other.Client())
+	presign := func(owner string) int {
+		t.Helper()
+		input.PartNumber = aws.Int32(1)
+		input.ExpectedBucketOwner = aws.String(owner)
+		presigned, err := presigner.PresignGetPart(t.Context(), input)
+		if err != nil {
+			t.Fatal(err)
+		} else if !strings.Contains(presigned.URL, "x-amz-expected-bucket-owner=") {
+			t.Fatalf("expected the owner in %s", presigned.URL)
+		}
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, presigned.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if status := presign(testutil.OtherOwner); status != http.StatusForbidden {
+		t.Fatal("unexpected", status)
+	} else if status := presign(testutil.Owner); status != http.StatusOK {
+		t.Fatal("unexpected", status)
+	}
+
+	// the null version completed in a suspended bucket needs the version read
+	suspended, parts := startUpload()
+	if err := s3Tester.PutBucketVersioning(t.Context(), bucket, types.BucketVersioningStatusSuspended); err != nil {
+		t.Fatal(err)
+	} else if _, err := s3Tester.CompleteMultipartUpload(t.Context(), bucket, object, suspended, parts); err != nil {
+		t.Fatal(err)
+	}
+	assertVersionRead(suspended, s3.Null)
+}
+
 // TestBucketPolicyCrossUser checks a grant to another user scoped by a policy
 // variable.
 func TestBucketPolicyCrossUser(t *testing.T) {
@@ -1083,7 +1333,7 @@ func TestBucketPolicyConditions(t *testing.T) {
 }
 
 // TestBucketPolicyVersionConditions checks that s3:VersionId conditions apply
-// to reads, copies and multi-delete requests of a version.
+// to reads, tagging, copies and multi-delete requests of a version.
 func TestBucketPolicyVersionConditions(t *testing.T) {
 	const (
 		bucket = "bucket"
@@ -1091,7 +1341,8 @@ func TestBucketPolicyVersionConditions(t *testing.T) {
 		object = "key"
 	)
 
-	s3Tester := testutil.NewTester(t)
+	s3Tester := testutil.NewTester(t, testutil.WithKeyPair(testutil.OtherOwner, testutil.OtherAccessKeyID, testutil.OtherSecretAccessKey))
+	other := s3Tester.ChangeAccessKey(t, testutil.OtherAccessKeyID, testutil.OtherSecretAccessKey)
 	if err := s3Tester.CreateBucket(t.Context(), bucket); err != nil {
 		t.Fatal(err)
 	} else if err := s3Tester.CreateBucket(t.Context(), dest); err != nil {
@@ -1107,20 +1358,32 @@ func TestBucketPolicyVersionConditions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	v3, err := s3Tester.PutObjectVersion(t.Context(), bucket, object, []byte("three"))
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	// deny access to the first version only
+	// deny access to the first version only, and let the other user tag the
+	// second version only
 	policy := fmt.Sprintf(`{
   "Version": "2012-10-17",
   "Statement": [
     {
       "Effect": "Deny",
       "Principal": "*",
-      "Action": ["s3:GetObjectVersion", "s3:DeleteObjectVersion"],
+      "Action": ["s3:GetObjectVersion", "s3:DeleteObjectVersion", "s3:GetObjectVersionTagging", "s3:PutObjectVersionTagging", "s3:DeleteObjectVersionTagging"],
+      "Resource": "arn:aws:s3:::%s/*",
+      "Condition": {"StringEquals": {"s3:VersionId": %q}}
+    },
+    {
+      "Effect": "Allow",
+      "Principal": %q,
+      "Action": ["s3:GetObjectVersionTagging", "s3:PutObjectVersionTagging", "s3:DeleteObjectVersionTagging"],
       "Resource": "arn:aws:s3:::%s/*",
       "Condition": {"StringEquals": {"s3:VersionId": %q}}
     }
   ]
-}`, bucket, v1)
+}`, bucket, v1, testutil.OtherOwner, bucket, v2)
 	if err := s3Tester.PutBucketPolicy(t.Context(), bucket, policy); err != nil {
 		t.Fatal(err)
 	}
@@ -1130,6 +1393,32 @@ func TestBucketPolicyVersionConditions(t *testing.T) {
 	if _, err := s3Tester.GetObjectVersion(t.Context(), bucket, object, aws.String(v2)); err != nil {
 		t.Fatal(err)
 	}
+
+	tags := []types.Tag{{Key: aws.String("project"), Value: aws.String("one")}}
+	_, err = s3Tester.PutObjectTagging(t.Context(), bucket, object, aws.String(v1), tags)
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+	_, err = s3Tester.GetObjectTagging(t.Context(), bucket, object, aws.String(v1))
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+	err = s3Tester.DeleteObjectTagging(t.Context(), bucket, object, aws.String(v1))
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+	if _, err := s3Tester.PutObjectTagging(t.Context(), bucket, object, aws.String(v2), tags); err != nil {
+		t.Fatal(err)
+	} else if _, err := s3Tester.GetObjectTagging(t.Context(), bucket, object, aws.String(v2)); err != nil {
+		t.Fatal(err)
+	} else if err := s3Tester.DeleteObjectTagging(t.Context(), bucket, object, aws.String(v2)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := other.PutObjectTagging(t.Context(), bucket, object, aws.String(v2), tags); err != nil {
+		t.Fatal(err)
+	} else if _, err := other.GetObjectTagging(t.Context(), bucket, object, aws.String(v2)); err != nil {
+		t.Fatal(err)
+	} else if err := other.DeleteObjectTagging(t.Context(), bucket, object, aws.String(v2)); err != nil {
+		t.Fatal(err)
+	}
+	_, err = other.PutObjectTagging(t.Context(), bucket, object, aws.String(v3), tags)
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+	_, err = other.GetObjectTagging(t.Context(), bucket, object, aws.String(v3))
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
 
 	_, err = s3Tester.CopyObjectVersion(t.Context(), bucket, object, aws.String(v1), dest, "copy")
 	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
@@ -1233,5 +1522,519 @@ func TestBucketPolicyObjectLockConditions(t *testing.T) {
 	err := other.PutObjectRetention(t.Context(), bucket, "key", nil, retention(20), false)
 	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
 	err = s3Tester.PutObjectRetention(t.Context(), bucket, "key", nil, retention(40), false)
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+}
+
+// putTaggedObject stores data under object with the X-Amz-Tagging value tags.
+func putTaggedObject(t *testing.T, s3Tester *testutil.S3Tester, bucket, object, tags string) *service.PutObjectOutput {
+	t.Helper()
+	resp, err := s3Tester.Client().PutObject(t.Context(), &service.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String(object), Body: strings.NewReader("data"), Tagging: aws.String(tags)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
+
+// TestBucketPolicyObjectTagConditions checks that existing and request tags
+// are supplied as condition keys to the tagging actions and GetObject.
+func TestBucketPolicyObjectTagConditions(t *testing.T) {
+	const bucket = "bucket"
+
+	s3Tester := testutil.NewTester(t, testutil.WithKeyPair(testutil.OtherOwner, testutil.OtherAccessKeyID, testutil.OtherSecretAccessKey))
+	other := s3Tester.ChangeAccessKey(t, testutil.OtherAccessKeyID, testutil.OtherSecretAccessKey)
+	if err := s3Tester.CreateBucket(t.Context(), bucket); err != nil {
+		t.Fatal(err)
+	}
+	putTaggedObject(t, s3Tester, bucket, "key", "project=one")
+
+	policy := fmt.Sprintf(`{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": "*",
+      "Action": ["s3:GetObject", "s3:GetObjectTagging"],
+      "Resource": "arn:aws:s3:::%[1]s/*",
+      "Condition": {"StringEquals": {"s3:ExistingObjectTag/project": "one"}}
+    },
+    {
+      "Effect": "Allow",
+      "Principal": "*",
+      "Action": "s3:PutObjectTagging",
+      "Resource": "arn:aws:s3:::%[1]s/*",
+      "Condition": {"StringEquals": {"s3:RequestObjectTag/project": "two"}, "ForAllValues:StringEquals": {"s3:RequestObjectTagKeys": ["project"]}}
+    }
+  ]
+}`, bucket)
+	if err := s3Tester.PutBucketPolicy(t.Context(), bucket, policy); err != nil {
+		t.Fatal(err)
+	}
+
+	// the existing tag allows the read, and the tag count
+	resp, err := other.Client().GetObject(t.Context(), &service.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String("key")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if aws.ToInt32(resp.TagCount) != 1 {
+		t.Fatalf("expected a tag count of 1, got %d", aws.ToInt32(resp.TagCount))
+	}
+
+	// only the requested tags the policy names may be stored
+	_, err = other.PutObjectTagging(t.Context(), bucket, "key", nil, []types.Tag{{Key: aws.String("project"), Value: aws.String("bad")}})
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+	if _, err := other.PutObjectTagging(t.Context(), bucket, "key", nil, []types.Tag{{Key: aws.String("project"), Value: aws.String("two")}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// the new tags no longer satisfy the read
+	_, err = other.Client().GetObject(t.Context(), &service.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String("key")})
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+	err = other.DeleteObjectTagging(t.Context(), bucket, "key", nil)
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+	_, err = other.GetObjectTagging(t.Context(), bucket, "key", aws.String("null"))
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+
+	// a PutObject grant does not grant stamping tags on the new object
+	policy = statementPolicy(bucket+"/*", "s3:PutObject")
+	if err := s3Tester.PutBucketPolicy(t.Context(), bucket, policy); err != nil {
+		t.Fatal(err)
+	}
+	_, err = other.Client().PutObject(t.Context(), &service.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String("key"), Body: strings.NewReader("replacement"), Tagging: aws.String("project=two")})
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+}
+
+// TestBucketPolicyTaggingActions checks that each tagging API is granted by
+// its own action.
+func TestBucketPolicyTaggingActions(t *testing.T) {
+	const bucket = "bucket"
+
+	s3Tester := testutil.NewTester(t, testutil.WithKeyPair(testutil.OtherOwner, testutil.OtherAccessKeyID, testutil.OtherSecretAccessKey))
+	other := s3Tester.ChangeAccessKey(t, testutil.OtherAccessKeyID, testutil.OtherSecretAccessKey)
+	if err := s3Tester.CreateBucket(t.Context(), bucket); err != nil {
+		t.Fatal(err)
+	} else if err := s3Tester.PutBucketVersioning(t.Context(), bucket, types.BucketVersioningStatusEnabled); err != nil {
+		t.Fatal(err)
+	}
+	version := putTaggedObject(t, s3Tester, bucket, "key", "project=one")
+	setPolicy := func(resource string, actions ...string) {
+		t.Helper()
+		if err := s3Tester.PutBucketPolicy(t.Context(), bucket, statementPolicy(resource, actions...)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// GetObject alone does not disclose the tag count
+	setPolicy(bucket+"/*", "s3:GetObject")
+	resp, err := other.Client().GetObject(t.Context(), &service.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String("key")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.TagCount != nil {
+		t.Fatalf("expected no tag count, got %d", *resp.TagCount)
+	}
+
+	// the version action grants reading an explicit version only
+	setPolicy(bucket+"/*", "s3:GetObjectVersionTagging")
+	tagging, err := other.GetObjectTagging(t.Context(), bucket, "key", version.VersionId)
+	if err != nil {
+		t.Fatal(err)
+	} else if len(tagging.TagSet) != 1 {
+		t.Fatalf("expected 1 tag, got %d", len(tagging.TagSet))
+	}
+	_, err = other.GetObjectTagging(t.Context(), bucket, "key", nil)
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+
+	// a copy that keeps the source's tag set needs s3:GetObjectTagging on the
+	// source and s3:PutObjectTagging on the copy, but one that replaces it with
+	// an empty tag set needs neither
+	copyObject := func(directive types.TaggingDirective) error {
+		_, err := other.Client().CopyObject(t.Context(), &service.CopyObjectInput{Bucket: aws.String(bucket), Key: aws.String("copy"), CopySource: aws.String(bucket + "/key"), TaggingDirective: directive})
+		return err
+	}
+	setPolicy(bucket+"/*", "s3:GetObject", "s3:PutObject", "s3:GetObjectTagging")
+	err = copyObject(types.TaggingDirectiveCopy)
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+	setPolicy(bucket+"/*", "s3:GetObject", "s3:PutObject", "s3:PutObjectTagging")
+	err = copyObject(types.TaggingDirectiveCopy)
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+	if err := copyObject(types.TaggingDirectiveReplace); err != nil {
+		t.Fatal(err)
+	}
+	setPolicy(bucket+"/*", "s3:GetObject", "s3:PutObject", "s3:GetObjectTagging", "s3:PutObjectTagging")
+	if err := copyObject(types.TaggingDirectiveCopy); err != nil {
+		t.Fatal(err)
+	}
+
+	// s3:PutBucketTagging grants deleting the tags as well
+	setPolicy(bucket, "s3:GetBucketTagging", "s3:PutBucketTagging")
+	if err := other.PutBucketTagging(t.Context(), bucket, []types.Tag{{Key: aws.String("owner"), Value: aws.String("other")}}); err != nil {
+		t.Fatal(err)
+	} else if _, err := other.GetBucketTagging(t.Context(), bucket); err != nil {
+		t.Fatal(err)
+	} else if err := other.DeleteBucketTagging(t.Context(), bucket); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestBucketPolicyExistingTagScope checks which requests S3 supplies existing
+// tags to: not a missing object, not an object being overwritten, and not an
+// action outside the reads and tagging actions.
+func TestBucketPolicyExistingTagScope(t *testing.T) {
+	const bucket = "bucket"
+
+	s3Tester := testutil.NewTester(t, testutil.WithKeyPair(testutil.OtherOwner, testutil.OtherAccessKeyID, testutil.OtherSecretAccessKey))
+	other := s3Tester.ChangeAccessKey(t, testutil.OtherAccessKeyID, testutil.OtherSecretAccessKey)
+	if err := s3Tester.CreateBucketWithObjectLock(t.Context(), bucket); err != nil {
+		t.Fatal(err)
+	}
+	putTaggedObject(t, s3Tester, bucket, "key", "project=one")
+
+	policy := fmt.Sprintf(`{
+  "Version": "2012-10-17",
+  "Statement": [
+    {"Effect": "Allow", "Principal": "*", "Action": "s3:ListBucket", "Resource": "arn:aws:s3:::%[1]s"},
+    {"Effect": "Allow", "Principal": "*", "Action": "s3:PutObject", "Resource": "arn:aws:s3:::%[1]s/*"},
+    {
+      "Effect": "Allow",
+      "Principal": "*",
+      "Action": ["s3:GetObject", "s3:GetObjectLegalHold", "s3:GetObjectTagging", "s3:PutObjectTagging"],
+      "Resource": "arn:aws:s3:::%[1]s/*",
+      "Condition": {"StringEquals": {"s3:ExistingObjectTag/project": "one"}}
+    }
+  ]
+}`, bucket)
+	if err := s3Tester.PutBucketPolicy(t.Context(), bucket, policy); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := other.GetObjectTagging(t.Context(), bucket, "key", nil); err != nil {
+		t.Fatal(err)
+	} else if _, err := other.GetObjectVersion(t.Context(), bucket, "key", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// a legal hold read sees the existing tags as missing
+	_, err := other.GetObjectLegalHold(t.Context(), bucket, "key", nil)
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+
+	// a missing object has no tags to satisfy the condition, so the caller
+	// is denied rather than told that it is missing
+	_, err = other.GetObjectTagging(t.Context(), bucket, "missing", nil)
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+
+	// the existing tags of an object being overwritten do not grant
+	// permission to tag the new one
+	_, err = other.Client().PutObject(t.Context(), &service.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String("key"), Body: strings.NewReader("replacement"), Tagging: aws.String("project=one")})
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+	if _, err := other.PutObject(t.Context(), bucket, "key", strings.NewReader("replacement"), nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestBucketPolicyExistingTagVariables checks that existing tags read through
+// policy variables are supplied as condition keys are, in condition values and
+// resources alike.
+func TestBucketPolicyExistingTagVariables(t *testing.T) {
+	const bucket = "bucket"
+
+	s3Tester := testutil.NewTester(t, testutil.WithKeyPair(testutil.OtherOwner, testutil.OtherAccessKeyID, testutil.OtherSecretAccessKey))
+	other := s3Tester.ChangeAccessKey(t, testutil.OtherAccessKeyID, testutil.OtherSecretAccessKey)
+	if err := s3Tester.CreateBucket(t.Context(), bucket); err != nil {
+		t.Fatal(err)
+	}
+	for object, tags := range map[string]string{
+		"public/match":    "folder=public",
+		"private/nomatch": "folder=public",
+		"principal":       "principal=Account",
+		"anonymous":       "principal=Anonymous",
+	} {
+		putTaggedObject(t, s3Tester, bucket, object, tags)
+	}
+
+	policy := fmt.Sprintf(`{
+  "Version": "2012-10-17",
+  "Statement": [
+    {"Effect": "Allow", "Principal": "*", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::%[1]s/${s3:ExistingObjectTag/folder}/*"},
+    {
+      "Effect": "Allow",
+      "Principal": "*",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::%[1]s/*",
+      "Condition": {"StringEquals": {"aws:PrincipalType": "${s3:ExistingObjectTag/principal}"}}
+    }
+  ]
+}`, bucket)
+	if err := s3Tester.PutBucketPolicy(t.Context(), bucket, policy); err != nil {
+		t.Fatal(err)
+	}
+
+	for object, allowed := range map[string]bool{"public/match": true, "private/nomatch": false, "principal": true, "anonymous": false} {
+		_, err := other.GetObjectVersion(t.Context(), bucket, object, nil)
+		if allowed && err != nil {
+			t.Fatalf("expected %s to be readable, got %v", object, err)
+		} else if !allowed {
+			testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+		}
+	}
+}
+
+// TestBucketPolicyUploadPartCopyExistingTags checks that UploadPartCopy checks
+// the source read against the tags of the version it copies, as CopyObject
+// does.
+func TestBucketPolicyUploadPartCopyExistingTags(t *testing.T) {
+	const bucket = "bucket"
+
+	s3Tester := testutil.NewTester(t, testutil.WithKeyPair(testutil.OtherOwner, testutil.OtherAccessKeyID, testutil.OtherSecretAccessKey))
+	other := s3Tester.ChangeAccessKey(t, testutil.OtherAccessKeyID, testutil.OtherSecretAccessKey)
+	if err := s3Tester.CreateBucket(t.Context(), bucket); err != nil {
+		t.Fatal(err)
+	}
+	putTaggedObject(t, s3Tester, bucket, "allowed", "project=one")
+	putTaggedObject(t, s3Tester, bucket, "denied", "project=two")
+
+	policy := fmt.Sprintf(`{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": "*",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::%[1]s/*",
+      "Condition": {"StringEquals": {"s3:ExistingObjectTag/project": "one"}}
+    },
+    {"Effect": "Allow", "Principal": "*", "Action": "s3:PutObject", "Resource": "arn:aws:s3:::%[1]s/*"}
+  ]
+}`, bucket)
+	if err := s3Tester.PutBucketPolicy(t.Context(), bucket, policy); err != nil {
+		t.Fatal(err)
+	}
+
+	upload, err := other.CreateMultipartUpload(t.Context(), bucket, "destination", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := testutil.UploadPartCopyOptions{PartNumber: 1}
+	if _, err := other.UploadPartCopy(t.Context(), bucket, "allowed", bucket, "destination", *upload.UploadId, opts); err != nil {
+		t.Fatal(err)
+	}
+	_, err = other.UploadPartCopy(t.Context(), bucket, "denied", bucket, "destination", *upload.UploadId, opts)
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+}
+
+// TestBucketPolicyGetObjectAttributesExistingTags checks that both actions a
+// GetObjectAttributes request requires are checked against the existing tags
+// of the version it reports, whichever of them a statement conditions on them.
+func TestBucketPolicyGetObjectAttributesExistingTags(t *testing.T) {
+	const (
+		bucket     = "bucket"
+		reads      = `["s3:GetObject", "s3:GetObjectVersion"]`
+		attributes = `["s3:GetObjectAttributes", "s3:GetObjectVersionAttributes"]`
+	)
+
+	s3Tester := testutil.NewTester(t, testutil.WithKeyPair(testutil.OtherOwner, testutil.OtherAccessKeyID, testutil.OtherSecretAccessKey))
+	other := s3Tester.ChangeAccessKey(t, testutil.OtherAccessKeyID, testutil.OtherSecretAccessKey)
+	if err := s3Tester.CreateBucket(t.Context(), bucket); err != nil {
+		t.Fatal(err)
+	} else if err := s3Tester.PutBucketVersioning(t.Context(), bucket, types.BucketVersioningStatusEnabled); err != nil {
+		t.Fatal(err)
+	}
+	allowed := putTaggedObject(t, s3Tester, bucket, "allowed", "project=one").VersionId
+	denied := putTaggedObject(t, s3Tester, bucket, "denied", "project=two").VersionId
+
+	// statement applies effect to actions on every object, or only on those
+	// tagged project=value when value is set
+	statement := func(effect, actions, value string) string {
+		var condition string
+		if value != "" {
+			condition = fmt.Sprintf(`, "Condition": {"StringEquals": {"s3:ExistingObjectTag/project": %q}}`, value)
+		}
+		return fmt.Sprintf(`{"Effect": %q, "Principal": "*", "Action": %s, "Resource": "arn:aws:s3:::%s/*"%s}`, effect, actions, bucket, condition)
+	}
+
+	// assertAttributes reads the attributes of object, both as the current
+	// version and addressed by ID
+	assertAttributes := func(object string, version *string, allow bool) {
+		t.Helper()
+		for _, addressed := range []*string{nil, version} {
+			_, err := other.Client().GetObjectAttributes(t.Context(), &service.GetObjectAttributesInput{
+				Bucket:           aws.String(bucket),
+				Key:              aws.String(object),
+				VersionId:        addressed,
+				ObjectAttributes: []types.ObjectAttributes{types.ObjectAttributesEtag},
+			})
+			if allow && err != nil {
+				t.Fatal(err)
+			} else if !allow {
+				testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+			}
+		}
+	}
+
+	// every policy allows the attributes of the object tagged project=one and
+	// not those of the object tagged project=two, whichever of the two actions
+	// the condition sits on and whether it grants or refuses
+	policies := []string{
+		fmt.Sprintf(`[%s, %s]`, statement("Allow", reads, "one"), statement("Allow", attributes, "")),
+		fmt.Sprintf(`[%s, %s]`, statement("Allow", reads, ""), statement("Allow", attributes, "one")),
+		fmt.Sprintf(`[%s, %s, %s]`, statement("Allow", reads, ""), statement("Allow", attributes, ""), statement("Deny", reads, "two")),
+		fmt.Sprintf(`[%s, %s, %s]`, statement("Allow", reads, ""), statement("Allow", attributes, ""), statement("Deny", attributes, "two")),
+	}
+	for _, statements := range policies {
+		policy := fmt.Sprintf(`{"Version": "2012-10-17", "Statement": %s}`, statements)
+		if err := s3Tester.PutBucketPolicy(t.Context(), bucket, policy); err != nil {
+			t.Fatal(err)
+		}
+		assertAttributes("allowed", allowed, true)
+		assertAttributes("denied", denied, false)
+	}
+}
+
+// TestBucketPolicyWriteTagConditions checks that s3:PutObject sees the tags a
+// write applies, both to grant and to deny it.
+func TestBucketPolicyWriteTagConditions(t *testing.T) {
+	const (
+		bucket = "bucket"
+		object = "key"
+	)
+
+	s3Tester := testutil.NewTester(t, testutil.WithKeyPair(testutil.OtherOwner, testutil.OtherAccessKeyID, testutil.OtherSecretAccessKey))
+	other := s3Tester.ChangeAccessKey(t, testutil.OtherAccessKeyID, testutil.OtherSecretAccessKey)
+
+	if err := s3Tester.CreateBucket(t.Context(), bucket); err != nil {
+		t.Fatal(err)
+	}
+	putTaggedObject(t, s3Tester, bucket, "public", "classification=public")
+	putTaggedObject(t, s3Tester, bucket, "secret", "classification=secret")
+	// s3:GetObjectTagging lets the COPY directive copy the source's tag set
+	policy := fmt.Sprintf(`{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": %q,
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::%s/*",
+      "Condition": {"StringEquals": {"s3:RequestObjectTag/classification": "public"}}
+    },
+    {
+      "Effect": "Allow",
+      "Principal": %q,
+      "Action": ["s3:GetObject", "s3:GetObjectTagging", "s3:PutObjectTagging"],
+      "Resource": "arn:aws:s3:::%s/*"
+    },
+    {
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::%s/*",
+      "Condition": {"StringEquals": {"s3:RequestObjectTag/classification": "secret"}}
+    }
+  ]
+}`, testutil.OtherOwner, bucket, testutil.OtherOwner, bucket, bucket)
+	if err := s3Tester.PutBucketPolicy(t.Context(), bucket, policy); err != nil {
+		t.Fatal(err)
+	}
+
+	put := func(tester *testutil.S3Tester, tags string) error {
+		_, err := tester.Client().PutObject(t.Context(), &service.PutObjectInput{Bucket: aws.String(bucket), Key: aws.String(object), Body: strings.NewReader("data"), Tagging: aws.String(tags)})
+		return err
+	}
+	if err := put(other, "classification=public"); err != nil {
+		t.Fatal(err)
+	}
+	err := put(other, "project=one")
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+	err = put(other, "classification=secret")
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+	err = put(s3Tester, "classification=secret")
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+
+	createUpload := func(tester *testutil.S3Tester, tags string) error {
+		_, err := tester.Client().CreateMultipartUpload(t.Context(), &service.CreateMultipartUploadInput{Bucket: aws.String(bucket), Key: aws.String(object), Tagging: aws.String(tags)})
+		return err
+	}
+	if err := createUpload(other, "classification=public"); err != nil {
+		t.Fatal(err)
+	}
+	err = createUpload(s3Tester, "classification=secret")
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+
+	// a copy is checked with the tags it applies, its source's unless it
+	// replaces them
+	copyObject := func(tester *testutil.S3Tester, source string, directive types.TaggingDirective, tags *string) error {
+		_, err := tester.Client().CopyObject(t.Context(), &service.CopyObjectInput{Bucket: aws.String(bucket), Key: aws.String("copy"), CopySource: aws.String(bucket + "/" + source), TaggingDirective: directive, Tagging: tags})
+		return err
+	}
+	if err := copyObject(other, "public", types.TaggingDirectiveCopy, nil); err != nil {
+		t.Fatal(err)
+	} else if err := copyObject(other, "secret", types.TaggingDirectiveReplace, aws.String("classification=public")); err != nil {
+		t.Fatal(err)
+	}
+	err = copyObject(other, "secret", types.TaggingDirectiveCopy, nil)
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+	err = copyObject(s3Tester, "secret", types.TaggingDirectiveCopy, nil)
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+	err = copyObject(s3Tester, "public", types.TaggingDirectiveReplace, aws.String("classification=secret"))
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+}
+
+// TestBucketPolicyTaggingConditions checks that tag conditions see the tags a
+// PutObjectTagging body applies.
+func TestBucketPolicyTaggingConditions(t *testing.T) {
+	const (
+		bucket = "bucket"
+		object = "key"
+	)
+
+	s3Tester := testutil.NewTester(t, testutil.WithKeyPair(testutil.OtherOwner, testutil.OtherAccessKeyID, testutil.OtherSecretAccessKey))
+	other := s3Tester.ChangeAccessKey(t, testutil.OtherAccessKeyID, testutil.OtherSecretAccessKey)
+
+	if err := s3Tester.CreateBucket(t.Context(), bucket); err != nil {
+		t.Fatal(err)
+	} else if err := s3Tester.PutBucketVersioning(t.Context(), bucket, types.BucketVersioningStatusEnabled); err != nil {
+		t.Fatal(err)
+	}
+	version, err := s3Tester.PutObjectVersion(t.Context(), bucket, object, []byte("value"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := fmt.Sprintf(`{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": %q,
+      "Action": "s3:PutObjectTagging",
+      "Resource": "arn:aws:s3:::%s/*",
+      "Condition": {"ForAllValues:StringEquals": {"s3:RequestObjectTagKeys": ["classification"]}}
+    },
+    {
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": ["s3:PutObjectTagging", "s3:PutObjectVersionTagging"],
+      "Resource": "arn:aws:s3:::%s/*",
+      "Condition": {"StringEquals": {"s3:RequestObjectTag/classification": "secret"}}
+    }
+  ]
+}`, testutil.OtherOwner, bucket, bucket)
+	if err := s3Tester.PutBucketPolicy(t.Context(), bucket, policy); err != nil {
+		t.Fatal(err)
+	}
+
+	classification := func(value string) []types.Tag {
+		return []types.Tag{{Key: aws.String("classification"), Value: aws.String(value)}}
+	}
+	if _, err := other.PutObjectTagging(t.Context(), bucket, object, nil, classification("public")); err != nil {
+		t.Fatal(err)
+	}
+	_, err = other.PutObjectTagging(t.Context(), bucket, object, nil, []types.Tag{{Key: aws.String("project"), Value: aws.String("one")}})
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+	_, err = other.PutObjectTagging(t.Context(), bucket, object, nil, classification("secret"))
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+	_, err = s3Tester.PutObjectTagging(t.Context(), bucket, object, nil, classification("secret"))
+	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
+	_, err = s3Tester.PutObjectTagging(t.Context(), bucket, object, aws.String(version), classification("secret"))
 	testutil.AssertS3Error(t, s3errs.ErrAccessDenied, err)
 }

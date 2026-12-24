@@ -36,10 +36,11 @@ type (
 		staged      map[types.Hash256]*uploadedObject
 		handles     map[*sdk.Object]types.Hash256
 		events      []sdk.ObjectEvent
-		eventsErr   error // when set, ObjectEvents returns this error
+		eventsErr   error // when set, the event listings return this error
 		deleteErr   error // when set, DeleteObject returns this error
 		slabSize    int64
 		failUploads bool
+		addHook     func() // when non-nil, every packed upload Add runs this first
 
 		accountErr       error
 		pruneSlabsCalls  int
@@ -47,9 +48,10 @@ type (
 
 		pinErr      error                 // when non-nil, PinObject returns this error
 		pinAttempts int                   // number of PinObject calls observed
+		prePinHook  func()                // when non-nil, PinObject runs this first
 		pinHook     func(obj *sdk.Object) // when non-nil, PinObject runs this after a successful pin
 
-		objectEventCalls int // number of ObjectEvents calls observed
+		objectEventCalls int // number of event listing calls observed
 	}
 
 	uploadedObject struct {
@@ -63,15 +65,23 @@ type (
 
 	memoryPackedUpload struct {
 		sdk *MemorySDK
+		ctx context.Context
 
 		// guarded by sdk.mu
 		objects []*uploadedObject
 		length  int64
+		closed  bool
 	}
 )
 
-// errObjectNotFound stands in for the indexer not knowing an object.
-var errObjectNotFound = errors.New("object not found")
+var (
+	// errObjectNotFound stands in for the indexer not knowing an object.
+	errObjectNotFound = errors.New("object not found")
+
+	// errClosed stands in for the SDK's error for a packed upload used after
+	// a cancelled call closed it.
+	errClosed = errors.New("handle is closed")
+)
 
 // NewMemorySDK creates a new in-memory SDK for testing.
 func NewMemorySDK() *MemorySDK {
@@ -112,18 +122,15 @@ func (o *uploadedObject) seal(metadata []byte) sdk.SealedObject {
 }
 
 // handle returns a new SDK object standing for the uploaded one, carrying its
-// metadata the way one from the real SDK does.
-//
-// s.mu must be held.
+// metadata the way one from the real SDK does. The caller must hold s.mu.
 func (s *MemorySDK) handle(obj *uploadedObject) *sdk.Object {
 	h := sdk.NewEmptyObject().WithMetadata(obj.metadata)
 	s.handles[h] = obj.id()
 	return h
 }
 
-// lookup resolves an issued object to the uploaded one it stands for.
-//
-// s.mu must be held.
+// lookup resolves an issued object to the uploaded one it stands for. The
+// caller must hold s.mu.
 func (s *MemorySDK) lookup(obj *sdk.Object) (*uploadedObject, error) {
 	id, ok := s.handles[obj]
 	if !ok {
@@ -206,24 +213,16 @@ func (s *MemorySDK) Download(_ context.Context, obj *sdk.Object, rnge *s3.Object
 	return io.NopCloser(bytes.NewReader(data)), nil
 }
 
-// SetEvents replaces the events returned by ObjectEvents.
+// SetEvents replaces the events returned by the event listings.
 func (s *MemorySDK) SetEvents(events []sdk.ObjectEvent) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.events = events
 }
 
-// ObjectEvents returns object events starting from the given cursor, up to the
-// given limit.
-func (s *MemorySDK) ObjectEvents(_ context.Context, cursor slabs.Cursor, limit int) ([]sdk.ObjectEvent, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	s.objectEventCalls++
-	if s.eventsErr != nil {
-		return nil, s.eventsErr
-	}
-
+// eventsAfter returns the events following cursor, up to the given limit. The
+// caller must hold s.mu.
+func (s *MemorySDK) eventsAfter(cursor slabs.Cursor, limit int) []sdk.ObjectEvent {
 	sorted := slices.Clone(s.events)
 	slices.SortFunc(sorted, func(a, b sdk.ObjectEvent) int {
 		if c := a.UpdatedAt.Compare(b.UpdatedAt); c != 0 {
@@ -239,6 +238,27 @@ func (s *MemorySDK) ObjectEvents(_ context.Context, cursor slabs.Cursor, limit i
 		if !after {
 			continue
 		}
+		filtered = append(filtered, ev)
+		if len(filtered) >= limit {
+			break
+		}
+	}
+	return filtered
+}
+
+// ObjectEvents returns object events starting from the given cursor, up to the
+// given limit.
+func (s *MemorySDK) ObjectEvents(_ context.Context, cursor slabs.Cursor, limit int) ([]sdk.ObjectEvent, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.objectEventCalls++
+	if s.eventsErr != nil {
+		return nil, s.eventsErr
+	}
+
+	events := s.eventsAfter(cursor, limit)
+	for i, ev := range events {
 		// The real feed hands out a fresh handle per call, which the caller
 		// owns and may close, so reuse one and the next call reads an object
 		// that has already been closed. Every object this SDK issues has to
@@ -246,14 +266,46 @@ func (s *MemorySDK) ObjectEvents(_ context.Context, cursor slabs.Cursor, limit i
 		if ev.Object != nil {
 			h := sdk.NewEmptyObject().WithMetadata(ev.Object.Metadata())
 			s.handles[h] = ev.ID
-			ev.Object = h
-		}
-		filtered = append(filtered, ev)
-		if len(filtered) >= limit {
-			break
+			events[i].Object = h
 		}
 	}
-	return filtered, nil
+	return events, nil
+}
+
+// ObjectEventSummaries returns object event summaries starting from the given
+// cursor, up to the given limit.
+func (s *MemorySDK) ObjectEventSummaries(_ context.Context, cursor slabs.Cursor, limit int) ([]sdk.ObjectEventSummary, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.objectEventCalls++
+	if s.eventsErr != nil {
+		return nil, s.eventsErr
+	}
+
+	events := s.eventsAfter(cursor, limit)
+	summaries := make([]sdk.ObjectEventSummary, 0, len(events))
+	for _, ev := range events {
+		summary := sdk.ObjectEventSummary{
+			ID:        ev.ID,
+			Deleted:   ev.Deleted,
+			UpdatedAt: ev.UpdatedAt,
+		}
+		if ev.Object != nil {
+			var size uint64
+			if uploaded, ok := s.objects[ev.ID]; ok {
+				size = uint64(len(uploaded.data))
+			}
+			summary.Object = &sdk.ObjectSummary{
+				ID:        ev.ID,
+				Size:      size,
+				Metadata:  ev.Object.Metadata(),
+				UpdatedAt: ev.UpdatedAt,
+			}
+		}
+		summaries = append(summaries, summary)
+	}
+	return summaries, nil
 }
 
 // ObjectEventCalls returns how many times the event stream was enumerated.
@@ -397,21 +449,49 @@ func (s *MemorySDK) SetFailUploads(fail bool) {
 	s.failUploads = fail
 }
 
-// UploadPacked creates a new packed upload.
-func (s *MemorySDK) UploadPacked(_ context.Context, _ ...sdk.UploadOption) (sia.PackedUpload, error) {
+// SetAddHook configures a callback every packed upload Add runs before adding
+// its object. Pass nil to remove it.
+func (s *MemorySDK) SetAddHook(fn func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.addHook = fn
+}
+
+// UploadPacked creates a new packed upload. Like the SDK's, it is closed by
+// an Add made after ctx is cancelled.
+func (s *MemorySDK) UploadPacked(ctx context.Context, _ ...sdk.UploadOption) (sia.PackedUpload, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.failUploads {
 		return nil, errors.New("upload failed")
 	}
-	return &memoryPackedUpload{sdk: s}, nil
+	return &memoryPackedUpload{sdk: s, ctx: ctx}, nil
 }
 
-// PinObject pins the given object.
-func (s *MemorySDK) PinObject(_ context.Context, obj *sdk.Object) error {
+// SetPrePinHook configures a callback PinObject runs before pinning. Pass nil
+// to remove it.
+func (s *MemorySDK) SetPrePinHook(fn func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.prePinHook = fn
+}
+
+// PinObject pins the given object. Like the SDK, it returns the context's
+// cause once ctx is cancelled.
+func (s *MemorySDK) PinObject(ctx context.Context, obj *sdk.Object) error {
+	s.mu.Lock()
+	before := s.prePinHook
+	s.mu.Unlock()
+	if before != nil {
+		before()
+	}
+
 	s.mu.Lock()
 	s.pinAttempts++
-	if err := s.pinErr; err != nil {
+	if err := context.Cause(ctx); err != nil {
+		s.mu.Unlock()
+		return err
+	} else if err := s.pinErr; err != nil {
 		s.mu.Unlock()
 		return err
 	}
@@ -442,7 +522,7 @@ func (s *MemorySDK) SetPinHook(fn func(obj *sdk.Object)) {
 	s.pinHook = fn
 }
 
-// SetEventsError configures the error returned by future ObjectEvents calls.
+// SetEventsError configures the error returned by future event listing calls.
 // Pass nil to restore the default behavior.
 func (s *MemorySDK) SetEventsError(err error) {
 	s.mu.Lock()
@@ -496,6 +576,25 @@ func (s *MemorySDK) UnsealObject(sealed sdk.SealedObject) (*sdk.Object, error) {
 }
 
 func (u *memoryPackedUpload) Add(r io.Reader) (int64, error) {
+	u.sdk.mu.Lock()
+	hook := u.sdk.addHook
+	u.sdk.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+
+	u.sdk.mu.Lock()
+	if u.closed {
+		u.sdk.mu.Unlock()
+		return 0, errClosed
+	} else if err := context.Cause(u.ctx); err != nil {
+		// a cancelled add closes the whole packed upload
+		u.closed = true
+		u.sdk.mu.Unlock()
+		return 0, err
+	}
+	u.sdk.mu.Unlock()
+
 	data, err := io.ReadAll(r)
 	if err != nil {
 		return 0, err
@@ -525,6 +624,9 @@ func (u *memoryPackedUpload) Remaining() int64 {
 func (u *memoryPackedUpload) Finalize() ([]*sdk.Object, error) {
 	u.sdk.mu.Lock()
 	defer u.sdk.mu.Unlock()
+	if u.closed {
+		return nil, errClosed
+	}
 
 	var results []*sdk.Object
 	for _, obj := range u.objects {

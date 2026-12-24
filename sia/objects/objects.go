@@ -49,14 +49,23 @@ type Object struct {
 	IsDeleteMarker bool
 	PartsCount     int32
 	Meta           map[string]string
+	Tags           s3.TagSet
 	Offset         int64
 	Length         int64
 	Size           int64
 	ContentMD5     [16]byte
 	LastModified   time.Time
 
+	// PartChecksum is the digest of the part a partNumber read selected, nil
+	// when the part carries none.
+	PartChecksum []byte
+
 	// ObjectLock is the version's lock state, nil when it carries none.
 	ObjectLock *s3.ObjectLockState
+
+	// Parts are the parts of a pending multipart object, read in the same
+	// transaction as the rest of the object. nil otherwise.
+	Parts []Part
 }
 
 // SiaObject pairs a Sia object ID with its sealed metadata.
@@ -90,6 +99,7 @@ func (o *Object) Attrs() s3.ObjectAttrs {
 type PutOptions struct {
 	ContentMD5 [16]byte
 	Meta       map[string]string
+	Tags       s3.TagSet
 	Length     int64
 
 	// FileName is the pending upload file backing the object, or nil when the
@@ -116,12 +126,47 @@ type ObjectForUpload struct {
 	LastModified time.Time
 }
 
+// MultipartChecksum is the additional checksum a multipart upload was created
+// with, zero when the client asked for none.
+type MultipartChecksum struct {
+	Algorithm s3.ChecksumAlgorithm
+	Type      s3.ChecksumType
+}
+
 // Part represents a single part of a multipart upload.
 type Part struct {
 	PartNumber int
 	Filename   string
 	Size       int64
 	ContentMD5 [16]byte
+
+	// Checksum is the part's additional digest, nil when the upload has no
+	// algorithm.
+	Checksum []byte
+}
+
+// MultipartUpload is the upload a multipart upload ID addresses, or the version
+// it completed into.
+type MultipartUpload struct {
+	s3.UploadState
+
+	// Directory is the upload directory holding the part files, nil once the
+	// completed version is pinned.
+	Directory *string
+
+	// ChecksumAlgorithm is the upload's additional checksum algorithm, empty
+	// when it has none.
+	ChecksumAlgorithm s3.ChecksumAlgorithm
+}
+
+// MultipartPart is a part of a [MultipartUpload], addressed by its number.
+type MultipartPart struct {
+	MultipartUpload
+	Part
+	SiaObject *SiaObject
+
+	// Offset is the part's position in the completed version.
+	Offset int64
 }
 
 // UnpinnedObject identifies a Sia object that has been uploaded but not yet
@@ -138,6 +183,14 @@ type OrphanedFile struct {
 	Size     int64
 }
 
+// DeleteResult is the outcome of deleting one key of a batch.
+type DeleteResult struct {
+	VersionID      string
+	IsDeleteMarker bool
+	Orphan         OrphanedFile
+	Err            error
+}
+
 // SnapshotMetadata is attached to a snapshot's Sia object. It lets recovery
 // find snapshots and refuse ones it cannot restore.
 type SnapshotMetadata struct {
@@ -148,6 +201,7 @@ type SnapshotMetadata struct {
 	Generation  int64     `json:"generation"`
 	ObjectCount int64     `json:"objectCount"`
 	S3DVersion  string    `json:"s3dVersion"`
+	Scheduled   bool      `json:"scheduled"`
 }
 
 // Validate rejects metadata no version of s3d can have written. Unknown

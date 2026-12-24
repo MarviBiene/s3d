@@ -36,17 +36,17 @@ type UploadHostDiagnostic struct {
 
 // UploadDiagnosticEvent is one recent SDK upload event.
 type UploadDiagnosticEvent struct {
-	At          time.Time `json:"at"`
-	Kind        string    `json:"kind"`
-	Host        string    `json:"host,omitempty"`
-	Label       string    `json:"label,omitempty"`
-	Phase       string    `json:"phase,omitempty"`
-	SlabIndex   int       `json:"slabIndex"`
-	ShardIndex  int       `json:"shardIndex"`
-	Attempt     int       `json:"attempt,omitempty"`
-	ElapsedMS   int64     `json:"elapsedMs,omitempty"`
-	Reason      string    `json:"reason,omitempty"`
-	Detail      string    `json:"detail,omitempty"`
+	At         time.Time `json:"at"`
+	Kind       string    `json:"kind"`
+	Host       string    `json:"host,omitempty"`
+	Label      string    `json:"label,omitempty"`
+	Phase      string    `json:"phase,omitempty"`
+	SlabIndex  int       `json:"slabIndex"`
+	ShardIndex int       `json:"shardIndex"`
+	Attempt    int       `json:"attempt,omitempty"`
+	ElapsedMS  int64     `json:"elapsedMs,omitempty"`
+	Reason     string    `json:"reason,omitempty"`
+	Detail     string    `json:"detail,omitempty"`
 }
 
 // UploadDiagnostics summarizes host-level and whole-upload diagnostics since
@@ -61,8 +61,8 @@ type UploadDiagnostics struct {
 	SlabRetries         int64                    `json:"slabRetries"`
 	FinalFailures       int64                    `json:"finalFailures"`
 	FinalFailureReasons []UploadDiagnosticReason `json:"finalFailureReasons,omitempty"`
-	Hosts               []UploadHostDiagnostic  `json:"hosts,omitempty"`
-	Recent              []UploadDiagnosticEvent `json:"recent,omitempty"`
+	Hosts               []UploadHostDiagnostic   `json:"hosts,omitempty"`
+	Recent              []UploadDiagnosticEvent  `json:"recent,omitempty"`
 }
 
 // WithUploadDiagnostics attaches upload diagnostics to the admin handler.
