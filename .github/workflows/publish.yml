@@ -15,6 +15,8 @@ permissions: {}
 
 jobs:
   test:
+    # Fork pushes already run the Linux tests and Debian build in go-test.yml.
+    if: github.repository == 'SiaFoundation/s3d'
     permissions:
       contents: read
       pull-requests: read
