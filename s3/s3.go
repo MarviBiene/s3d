@@ -501,12 +501,13 @@ type Backend interface {
 }
 
 type s3 struct {
-	admin           AdminBackend
-	backend         Backend
-	hostBucketBases []string
-	logger          *zap.Logger
-	region          string
-	trustedProxies  []netip.Prefix
+	admin             AdminBackend
+	backend           Backend
+	hostBucketBases   []string
+	logger            *zap.Logger
+	region            string
+	trustedProxies    []netip.Prefix
+	uploadDiagnostics UploadDiagnosticsProvider
 }
 
 // Option is a configuration option for the S3 API handler.
@@ -624,26 +625,29 @@ func NewAdmin(b AdminBackend, opts ...Option) http.Handler {
 	}
 
 	return jape.Mux(map[string]jape.Handler{
-		"GET /prometheus":             s3.handlePrometheus,
-		"GET /stats/uploads":          s3.handleGetUploadStats,
-		"GET /repack":                 s3.handleRepackPage,
-		"GET /repack/preview":         s3.handleRepackPreview,
-		"GET /repack/status":          s3.handleRepackStatus,
-		"POST /repack/start":          s3.handleStartRepack,
-		"POST /repack/cancel":         s3.handleCancelRepack,
-		"POST /objects/flush":         s3.handleFlushObjects,
-		"POST /snapshots":             s3.handleCreateSnapshot,
-		"GET /snapshots":              s3.handleListSnapshots,
-		"DELETE /snapshots/:objectID": s3.handleDeleteSnapshot,
-		"GET /settings/snapshots":     s3.handleGetSnapshotSchedule,
-		"PUT /settings/snapshots":     s3.handleUpdateSnapshotSchedule,
-		"DELETE /settings/snapshots":  s3.handleDeleteSnapshotSchedule,
-		"GET /users":                  s3.handleListUsers,
-		"POST /users":                 s3.handleCreateUser,
-		"DELETE /users/:name":         s3.handleDeleteUser,
-		"GET /keys":                   s3.handleListAccessKeys,
-		"POST /keys":                  s3.handleCreateAccessKey,
-		"DELETE /keys/:accessKeyID":   s3.handleDeleteAccessKey,
+		"GET /prometheus":                 s3.handlePrometheus,
+		"GET /stats/uploads":              s3.handleGetUploadStats,
+		"GET /diagnostics/uploads":        s3.handleUploadDiagnosticsPage,
+		"GET /diagnostics/uploads/data":   s3.handleUploadDiagnosticsData,
+		"POST /diagnostics/uploads/reset": s3.handleResetUploadDiagnostics,
+		"GET /repack":                     s3.handleRepackPage,
+		"GET /repack/preview":             s3.handleRepackPreview,
+		"GET /repack/status":              s3.handleRepackStatus,
+		"POST /repack/start":              s3.handleStartRepack,
+		"POST /repack/cancel":             s3.handleCancelRepack,
+		"POST /objects/flush":             s3.handleFlushObjects,
+		"POST /snapshots":                 s3.handleCreateSnapshot,
+		"GET /snapshots":                  s3.handleListSnapshots,
+		"DELETE /snapshots/:objectID":     s3.handleDeleteSnapshot,
+		"GET /settings/snapshots":         s3.handleGetSnapshotSchedule,
+		"PUT /settings/snapshots":         s3.handleUpdateSnapshotSchedule,
+		"DELETE /settings/snapshots":      s3.handleDeleteSnapshotSchedule,
+		"GET /users":                      s3.handleListUsers,
+		"POST /users":                     s3.handleCreateUser,
+		"DELETE /users/:name":             s3.handleDeleteUser,
+		"GET /keys":                       s3.handleListAccessKeys,
+		"POST /keys":                      s3.handleCreateAccessKey,
+		"DELETE /keys/:accessKeyID":       s3.handleDeleteAccessKey,
 	})
 }
 
