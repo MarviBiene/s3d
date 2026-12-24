@@ -8,9 +8,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -62,6 +64,9 @@ type postUpload struct {
 	// chunked sends it without a Content-Length
 	signHeader bool
 	chunked    bool
+
+	// header is added to the request's HTTP headers
+	header http.Header
 
 	file     []byte
 	filename string
@@ -182,6 +187,9 @@ func (u *postUpload) post(t testing.TB, tester *testutil.S3Tester) (*http.Respon
 		t.Fatal(err)
 	}
 	req.Header.Set("Content-Type", contentType)
+	for name, values := range u.header {
+		req.Header[name] = values
+	}
 	if u.chunked {
 		req.ContentLength = -1
 	}
@@ -208,6 +216,20 @@ func (u *postUpload) post(t testing.TB, tester *testutil.S3Tester) (*http.Respon
 		t.Fatal(err)
 	}
 	return resp, read
+}
+
+// assertRejected posts the form and checks that it fails with expected.
+func (u *postUpload) assertRejected(t testing.TB, tester *testutil.S3Tester, expected s3errs.Error) {
+	t.Helper()
+
+	resp, body := u.post(t, tester)
+	var parsed s3.ErrorResponse
+	if err := xml.Unmarshal(body, &parsed); err != nil {
+		t.Fatalf("unparsable error response %q: %v", body, err)
+	} else if resp.StatusCode != expected.HTTPStatus || parsed.Code != expected.Code {
+		t.Fatalf("expected %d %s, got %d %s", expected.HTTPStatus, expected.Code,
+			resp.StatusCode, parsed.Code)
+	}
 }
 
 // TestPostObjectSDKForms covers the two form shapes the AWS SDKs produce. They
@@ -424,15 +446,7 @@ func TestPostObjectRejections(t *testing.T) {
 
 	assertRejected := func(upload *postUpload, expected s3errs.Error) {
 		t.Helper()
-
-		resp, body := upload.post(t, tester)
-		var parsed s3.ErrorResponse
-		if err := xml.Unmarshal(body, &parsed); err != nil {
-			t.Fatalf("unparsable error response %q: %v", body, err)
-		} else if resp.StatusCode != expected.HTTPStatus || parsed.Code != expected.Code {
-			t.Fatalf("expected %d %s, got %d %s", expected.HTTPStatus, expected.Code,
-				resp.StatusCode, parsed.Code)
-		}
+		upload.assertRejected(t, tester, expected)
 	}
 
 	// a wrong signature
@@ -463,19 +477,19 @@ func TestPostObjectRejections(t *testing.T) {
 	// a field no condition names
 	upload = newPostUpload(bucket, "rejected")
 	upload.unsigned = [][2]string{{"x-amz-meta-injected", "value"}}
-	assertRejected(upload, s3errs.ErrInvalidPolicyDocument)
+	assertRejected(upload, s3errs.ErrAccessDenied)
 
 	// a condition the form does not satisfy
 	upload = newPostUpload(bucket, "rejected")
 	upload.conditions = []any{[]any{"starts-with", "$key", "approved/"}}
-	assertRejected(upload, s3errs.ErrInvalidPolicyDocument)
+	assertRejected(upload, s3errs.ErrAccessDenied)
 
 	// every entry in a comma-separated Content-Type has to satisfy its
 	// starts-with condition
 	upload = newPostUpload(bucket, "rejected")
 	upload.conditions = []any{[]any{"starts-with", "$Content-Type", "image/"}}
 	upload.unsigned = [][2]string{{"Content-Type", "image/png, text/plain"}}
-	assertRejected(upload, s3errs.ErrInvalidPolicyDocument)
+	assertRejected(upload, s3errs.ErrAccessDenied)
 
 	// a bucket field that disagrees with the URL
 	upload = newPostUpload(bucket, "rejected")
@@ -511,7 +525,7 @@ func TestPostObjectRejections(t *testing.T) {
 	upload = newPostUpload(bucket, "rejected")
 	upload.policy = base64.StdEncoding.EncodeToString(
 		[]byte(`{"expiration":"` + expires + `","CONDITIONS":[["bogus","$key",""]]}`))
-	assertRejected(upload, s3errs.ErrInvalidPolicyDocument)
+	assertRejected(upload, s3errs.ErrAccessDenied)
 
 	// a checksum field that does not decode to a digest of the right length
 	upload = newPostUpload(bucket, "rejected")
@@ -532,7 +546,7 @@ func TestPostObjectRejections(t *testing.T) {
 	// a form without a file
 	upload = newPostUpload(bucket, "rejected")
 	upload.omitFile = true
-	assertRejected(upload, s3errs.ErrIncorrectNumberOfFilesInPostRequest)
+	assertRejected(upload, s3errs.ErrInvalidArgumentPostFile)
 
 	// a file above the content-length-range maximum
 	upload = newPostUpload(bucket, "rejected")
@@ -600,4 +614,88 @@ func TestPostObjectRejections(t *testing.T) {
 		t.Fatalf("expected %d %s, got %d %s", expected.HTTPStatus, expected.Code,
 			resp.StatusCode, parsed.Code)
 	}
+}
+
+// TestPostObjectTagging checks that a form's tagging field tags the object and
+// that an X-Amz-Tagging header, which a form upload ignores, cannot satisfy a
+// condition on those tags.
+func TestPostObjectTagging(t *testing.T) {
+	const (
+		bucket         = "post-tags"
+		document       = `<Tagging><TagSet><Tag><Key>project</Key><Value>one</Value></Tag></TagSet></Tagging>`
+		publicDocument = `<Tagging><TagSet><Tag><Key>classification</Key><Value>public</Value></Tag></TagSet></Tagging>`
+		secretDocument = `<Tagging><TagSet><Tag><Key>classification</Key><Value>secret</Value></Tag></TagSet></Tagging>`
+	)
+
+	s3Tester := testutil.NewTester(t, testutil.WithKeyPair(testutil.OtherOwner, testutil.OtherAccessKeyID, testutil.OtherSecretAccessKey))
+	if err := s3Tester.CreateBucket(t.Context(), bucket); err != nil {
+		t.Fatal(err)
+	}
+
+	// the owner's upload is tagged from the form
+	upload := newPostUpload(bucket, "owner")
+	upload.fields = append(upload.fields, [2]string{"tagging", document})
+	if resp, body := upload.post(t, s3Tester); resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected status %d, got %d: %s", http.StatusNoContent, resp.StatusCode, body)
+	}
+	tagging, err := s3Tester.GetObjectTagging(t.Context(), bucket, "owner", nil)
+	if err != nil {
+		t.Fatal(err)
+	} else if want := map[string]string{"project": "one"}; !reflect.DeepEqual(tagMap(tagging.TagSet), want) {
+		t.Fatalf("expected tags %v, got %v", want, tagMap(tagging.TagSet))
+	}
+
+	// s3:PutObject sees the form's tags, both to grant and to deny the write
+	policy := fmt.Sprintf(`{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": %q,
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::%s/*",
+      "Condition": {"StringEquals": {"s3:RequestObjectTag/classification": "public"}}
+    },
+    {
+      "Effect": "Allow",
+      "Principal": %q,
+      "Action": "s3:PutObjectTagging",
+      "Resource": "arn:aws:s3:::%s/*"
+    },
+    {
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::%s/*",
+      "Condition": {"StringEquals": {"s3:RequestObjectTag/classification": "secret"}}
+    }
+  ]
+}`, testutil.OtherOwner, bucket, testutil.OtherOwner, bucket, bucket)
+	if err := s3Tester.PutBucketPolicy(t.Context(), bucket, policy); err != nil {
+		t.Fatal(err)
+	}
+
+	// a header does not supply the tags
+	upload = newPostUpload(bucket, "header")
+	upload.accessKey, upload.secretKey = testutil.OtherAccessKeyID, testutil.OtherSecretAccessKey
+	upload.header = http.Header{s3.HeaderTagging: {"classification=public"}}
+	upload.assertRejected(t, s3Tester, s3errs.ErrAccessDenied)
+
+	// the form does
+	upload = newPostUpload(bucket, "other")
+	upload.accessKey, upload.secretKey = testutil.OtherAccessKeyID, testutil.OtherSecretAccessKey
+	upload.fields = append(upload.fields, [2]string{"tagging", publicDocument})
+	if resp, body := upload.post(t, s3Tester); resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected status %d, got %d: %s", http.StatusNoContent, resp.StatusCode, body)
+	}
+
+	// and is denied without them
+	upload = newPostUpload(bucket, "other")
+	upload.accessKey, upload.secretKey = testutil.OtherAccessKeyID, testutil.OtherSecretAccessKey
+	upload.assertRejected(t, s3Tester, s3errs.ErrAccessDenied)
+
+	// the Deny overrides even the owner
+	upload = newPostUpload(bucket, "owner")
+	upload.fields = append(upload.fields, [2]string{"tagging", secretDocument})
+	upload.assertRejected(t, s3Tester, s3errs.ErrAccessDenied)
 }

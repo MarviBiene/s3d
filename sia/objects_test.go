@@ -7,12 +7,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -501,6 +503,137 @@ func TestFlushObjects(t *testing.T) {
 	} else if !bytes.Equal(body, data) {
 		t.Fatal("data mismatch after flush")
 	}
+
+	// objects uploaded while the flush pins are left to the pin loop, so a
+	// flush under a steady stream of uploads returns. Every pin stages one
+	// more uploaded object.
+	bid := bucketID(t, store, bucket)
+	var stageMu sync.Mutex
+	var arrivals int
+	var stageErr error
+	stage := func() error {
+		stageMu.Lock()
+		defer stageMu.Unlock()
+		arrivals++
+		name := fmt.Sprintf("arrival-%d", arrivals)
+		arrival := frand.Bytes(16)
+		siaObj, err := memSDK.AddObject(t.Context(), bytes.NewReader(arrival))
+		if err != nil {
+			return err
+		}
+		sealed, err := memSDK.SealObject(siaObj)
+		if err != nil {
+			return err
+		}
+		fn := name + ".upload"
+		sum := frand.Entropy128()
+		if _, _, err := store.PutObject(bid, name, objects.PutOptions{ContentMD5: sum, Length: int64(len(arrival)), FileName: &fn}); err != nil {
+			return err
+		}
+		return store.MarkObjectUploaded(bid, name, "", sum, sealed, time.Now().Add(time.Hour))
+	}
+	memSDK.SetPinHook(func(*sdk.Object) {
+		if err := stage(); err != nil {
+			stageMu.Lock()
+			stageErr = errors.Join(stageErr, err)
+			stageMu.Unlock()
+		}
+	})
+	for range sia.PinBatchSize {
+		if err := stage(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	flushed := make(chan error, 1)
+	go func() { flushed <- backend.FlushObjects(t.Context()) }()
+	select {
+	case err := <-flushed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		memSDK.SetPinHook(nil)
+		t.Fatal("flush waited for objects uploaded after it began")
+	}
+	memSDK.SetPinHook(nil)
+	stageMu.Lock()
+	err = stageErr
+	stageMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// the arrivals await the next pin cycle
+	if _, ok, err := store.NextPinningAttempt(); err != nil {
+		t.Fatal(err)
+	} else if !ok {
+		t.Fatal("expected objects uploaded during the flush to await their pin")
+	} else if err := backend.PinObjects(t.Context()); err != nil {
+		t.Fatal(err)
+	} else if _, ok, err := store.NextPinningAttempt(); err != nil {
+		t.Fatal(err)
+	} else if ok {
+		t.Fatal("expected every object to be pinned")
+	}
+}
+
+// TestFlushObjectsCancelled verifies that a flush cancelled mid-upload, as on
+// shutdown, stops at the cancelled add instead of failing the rest of the
+// group against the closed packed upload, logs no warnings, and leaves the
+// objects pending for a later flush.
+func TestFlushObjectsCancelled(t *testing.T) {
+	const (
+		bucket  = "bucket"
+		objects = 5
+	)
+
+	log, logs := observedLogger(t)
+	memSDK := testutil.NewMemorySDK()
+	backend, store := testutil.NewBackend(t, testutil.WithSDK(memSDK), testutil.WithLogger(log))
+	s3Tester := testutil.NewTester(t, testutil.WithBackend(backend))
+
+	if err := s3Tester.CreateBucket(t.Context(), bucket); err != nil {
+		t.Fatal(err)
+	}
+	for i := range objects {
+		if _, err := s3Tester.PutObject(t.Context(), bucket, fmt.Sprintf("obj%d", i), bytes.NewReader(frand.Bytes(64)), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var adds int
+	memSDK.SetAddHook(func() {
+		adds++
+		cancel()
+	})
+
+	if err := backend.FlushObjects(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	} else if adds != 1 {
+		t.Fatalf("expected the upload to stop after the cancelled add, got %d adds", adds)
+	}
+	assertNoWarnings(t, logs)
+
+	// FailedUploads is kept by the backend, not the store
+	if stats, err := backend.UploadStats(t.Context()); err != nil {
+		t.Fatal(err)
+	} else if stats.FailedUploads != 0 {
+		t.Fatalf("expected no failed uploads, got %d", stats.FailedUploads)
+	} else if stats.PendingObjects != objects {
+		t.Fatalf("expected %d pending objects, got %d", objects, stats.PendingObjects)
+	}
+
+	// a later flush uploads and pins them
+	memSDK.SetAddHook(nil)
+	if err := backend.FlushObjects(t.Context()); err != nil {
+		t.Fatal(err)
+	} else if stats, err := store.UploadStats(); err != nil {
+		t.Fatal(err)
+	} else if stats.PendingObjects != 0 || stats.UnpinnedObjects != 0 {
+		t.Fatalf("expected every object pinned, got %d pending and %d unpinned", stats.PendingObjects, stats.UnpinnedObjects)
+	}
 }
 
 func TestCopyObject(t *testing.T) {
@@ -980,7 +1113,7 @@ func TestSyncMetadata(t *testing.T) {
 	deletedKey := stypes.Hash256{1, 2, 3}
 
 	// record a snapshot whose Sia object matches the deleted event
-	if snap, _, err := store.CreateSnapshot(); err != nil {
+	if snap, _, err := store.CreateSnapshot(false); err != nil {
 		t.Fatal(err)
 	} else if err := store.MarkSnapshotPinning(snap.ID, deletedKey, snap.ObjectCount); err != nil {
 		t.Fatal(err)
@@ -1071,7 +1204,7 @@ func TestSyncMetadata(t *testing.T) {
 
 	// record one snapshot object locally, leak another with no local record
 	recorded := uploadSnapshotObject(snapMeta)
-	if rec, _, err := store.CreateSnapshot(); err != nil {
+	if rec, _, err := store.CreateSnapshot(false); err != nil {
 		t.Fatal(err)
 	} else if err := store.MarkSnapshotPinning(rec.ID, memSDK.ObjectID(recorded), rec.ObjectCount); err != nil {
 		t.Fatal(err)
@@ -1105,7 +1238,7 @@ func TestSyncMetadata(t *testing.T) {
 	// an unknown snapshot object is adopted even while an upload is in flight,
 	// and the cursor advances past its event
 	foreign := uploadSnapshotObject(snapMeta)
-	pending, _, err := store.CreateSnapshot()
+	pending, _, err := store.CreateSnapshot(false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1967,5 +2100,138 @@ func TestPutObjectUndeclaredLength(t *testing.T) {
 		t.Fatal(err)
 	} else if obj.Size != 0 {
 		t.Fatalf("expected an empty object, got %d bytes", obj.Size)
+	}
+}
+
+// replaceOnFirstRead runs fn once, after the first object metadata read.
+type replaceOnFirstRead struct {
+	sia.Store
+	fn func()
+}
+
+func (s *replaceOnFirstRead) GetObjectWithTags(bucket s3.BucketID, object string, version s3.VersionRequest, partNumber *int32) (*objects.Object, error) {
+	obj, err := s.Store.GetObjectWithTags(bucket, object, version, partNumber)
+	if fn := s.fn; fn != nil {
+		s.fn = nil
+		fn()
+	}
+	return obj, err
+}
+
+// TestGetObjectReplacedMidRead covers a write landing between the metadata read
+// and the upload file open. An unversioned bucket reuses the null version ID,
+// so retrying the open against the same version could serve the replacement's
+// bytes under the first version's ETag, size and range. Replacing a multipart
+// object also deletes its part rows, so they have to be read with the object.
+func TestGetObjectReplacedMidRead(t *testing.T) {
+	const bucket, key = "race", "obj"
+	first := []byte("aaaa")
+	second := []byte("bbbbbbbbbbbb")
+
+	putObject := func(t *testing.T, s3Tester *testutil.S3Tester) {
+		if err := s3Tester.AddObject(bucket, key, first, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tests := []struct {
+		name     string
+		write    func(*testing.T, *testutil.S3Tester)
+		uploaded bool
+	}{
+		{
+			name:  "SinglePart",
+			write: putObject,
+		},
+		{
+			name: "Multipart",
+			write: func(t *testing.T, s3Tester *testutil.S3Tester) {
+				mu, err := s3Tester.CreateMultipartUpload(t.Context(), bucket, key, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				uploadID := *mu.UploadId
+				up, err := s3Tester.UploadPart(t.Context(), bucket, key, uploadID, 1, first)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := s3Tester.CompleteMultipartUpload(t.Context(), bucket, key, uploadID, []types.CompletedPart{
+					{PartNumber: aws.Int32(1), ETag: up.ETag},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name:     "Uploaded",
+			write:    putObject,
+			uploaded: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			log := zaptest.NewLogger(t)
+			dir := t.TempDir()
+
+			store, err := sqlite.OpenDatabase(filepath.Join(dir, "s3d.sqlite"), log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { store.Close() })
+
+			if err := store.CreateUser(testutil.Owner); err != nil {
+				t.Fatal(err)
+			} else if err := store.CreateAccessKey(testutil.Owner, testutil.AccessKeyID, testutil.SecretAccessKey); err != nil {
+				t.Fatal(err)
+			}
+
+			racer := &replaceOnFirstRead{Store: store}
+			memSDK := testutil.NewMemorySDK()
+			backend, err := sia.New(t.Context(), memSDK, racer, dir, sia.WithUploadDisabled(), sia.WithLogger(log))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { backend.Close() })
+			s3Tester := testutil.NewTester(t, testutil.WithBackend(backend))
+			if err := s3Tester.CreateBucket(t.Context(), bucket); err != nil {
+				t.Fatal(err)
+			}
+			tc.write(t, s3Tester)
+
+			// a flushed upload keeps its file until the pin lands, so the row names a file and a Sia object
+			if tc.uploaded {
+				memSDK.SetPinError(errors.New("pin blocked"))
+				if err := backend.FlushObjects(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// fn runs on the request handler's goroutine
+			racer.fn = func() {
+				if err := s3Tester.AddObject(bucket, key, second, nil); err != nil {
+					t.Error(err)
+				}
+			}
+
+			obj, err := s3Tester.GetObject(t.Context(), bucket, key, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer obj.Body.Close()
+
+			body, err := io.ReadAll(obj.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// the metadata must describe the bytes, and the replacement wins
+			sum := md5.Sum(body)
+			if obj.Size != int64(len(body)) {
+				t.Fatal("content length mismatch", obj.Size, len(body))
+			} else if obj.ContentMD5 != sum {
+				t.Fatal("etag mismatch", obj.ContentMD5, sum)
+			} else if !bytes.Equal(body, second) {
+				t.Fatal("expected the replacement body", len(body))
+			}
+		})
 	}
 }

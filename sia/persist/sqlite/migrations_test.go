@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/SiaFoundation/s3d/s3"
+	"github.com/SiaFoundation/s3d/sia/objects"
 	"go.sia.tech/core/types"
 	sdk "go.sia.tech/siastorage"
 	"go.uber.org/zap"
@@ -119,17 +122,11 @@ INSERT INTO object_parts (bucket_id, name, part_number, filename, content_md5, c
     (1, 'obj', 1, 'part1.dat', x'01', 5, 0),
     (1, 'obj', 2, 'part2.dat', x'02', 5, 5);`
 
-func initDBVersion(tb testing.TB, fp string, target int64, log *zap.Logger) *Store {
+// openV1Store opens a store at fp with the v1 schema applied and no migrations
+// run.
+func openV1Store(tb testing.TB, fp string, log *zap.Logger) *Store {
 	db, err := sql.Open("sqlite3", sqliteFilepath(fp))
 	if err != nil {
-		tb.Fatal(err)
-	}
-	tb.Cleanup(func() {
-		if err := db.Close(); err != nil {
-			tb.Fatal(err)
-		}
-	})
-	if _, err := db.Exec(initialSchema); err != nil {
 		tb.Fatal(err)
 	}
 
@@ -137,9 +134,15 @@ func initDBVersion(tb testing.TB, fp string, target int64, log *zap.Logger) *Sto
 	// errors
 	db.SetMaxOpenConns(1)
 
+	readers, err := sql.Open("sqlite3", readerFilepath(fp))
+	if err != nil {
+		tb.Fatal(err)
+	}
+
 	store := &Store{
-		db:  db,
-		log: log,
+		db:      db,
+		readers: readers,
+		log:     log,
 	}
 	tb.Cleanup(func() {
 		if err := store.Close(); err != nil {
@@ -147,6 +150,14 @@ func initDBVersion(tb testing.TB, fp string, target int64, log *zap.Logger) *Sto
 		}
 	})
 
+	if _, err := db.Exec(initialSchema); err != nil {
+		tb.Fatal(err)
+	}
+	return store
+}
+
+func initDBVersion(tb testing.TB, fp string, target int64, log *zap.Logger) *Store {
+	store := openV1Store(tb, fp, log)
 	if err := store.init(target); err != nil {
 		tb.Fatal(err)
 	}
@@ -160,14 +171,8 @@ func TestMigrationSiaObjectNormalization(t *testing.T) {
 	log := zaptest.NewLogger(t)
 	fp := filepath.Join(t.TempDir(), "s3d.sqlite3")
 
-	db, err := sql.Open("sqlite3", sqliteFilepath(fp))
-	if err != nil {
-		t.Fatal(err)
-	}
-	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(initialSchema); err != nil {
-		t.Fatal(err)
-	}
+	store := openV1Store(t, fp, log)
+	db := store.db
 
 	// the v1 database predates the versioned slab encoding, so the seeded
 	// blobs use the legacy encoding the normalization migration decodes
@@ -234,12 +239,6 @@ func TestMigrationSiaObjectNormalization(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	store := &Store{db: db, log: log}
-	t.Cleanup(func() {
-		if err := store.Close(); err != nil {
-			t.Fatal(err)
-		}
-	})
 	if err := store.init(int64(len(migrations) + 1)); err != nil {
 		t.Fatal(err)
 	}
@@ -583,7 +582,8 @@ func normalizeSchemaSQL(stmt string) string {
 		b.WriteString(line)
 		b.WriteString(" ")
 	}
-	return strings.Join(strings.Fields(strings.ReplaceAll(b.String(), `"`, "")), " ")
+	s := strings.Join(strings.Fields(strings.ReplaceAll(b.String(), `"`, "")), " ")
+	return strings.NewReplacer(" ,", ",", " )", ")").Replace(s)
 }
 
 // TestMigrationKeepsCustomIndexerURL checks the backfill only fills a missing
@@ -766,5 +766,153 @@ func TestMigrationDropPublicActions(t *testing.T) {
 		t.Fatal(err)
 	} else if status != "Enabled" {
 		t.Fatalf("expected versioning to be kept, got %q", status)
+	}
+}
+
+// TestMigrationTagging checks that the seeded object can be tagged after the
+// migration.
+func TestMigrationTagging(t *testing.T) {
+	log := zaptest.NewLogger(t)
+	fp := filepath.Join(t.TempDir(), "s3d.sqlite3")
+
+	const taggingVersion = 16
+	store := initDBVersion(t, fp, taggingVersion-1, log)
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	migrated, err := OpenDatabase(fp, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer migrated.Close()
+
+	tags := s3.TagSet{{Key: "project", Value: "one"}}
+	if _, err := migrated.PutObjectTagging(1, "obj", s3.NoVersion(), tags); err != nil {
+		t.Fatal(err)
+	} else if tagging, err := migrated.GetObjectTagging(1, "obj", s3.NoVersion()); err != nil {
+		t.Fatal(err)
+	} else if !reflect.DeepEqual(tagging.Tags, tags) {
+		t.Fatalf("expected tags %v, got %v", tags, tagging.Tags)
+	}
+}
+
+// TestMigrationNoncurrentTimestamp seeds versions at the schema version before
+// noncurrent_at and verifies the migration stamps each noncurrent version with
+// its successor's write time.
+func TestMigrationNoncurrentTimestamp(t *testing.T) {
+	log := zaptest.NewLogger(t)
+	fp := filepath.Join(t.TempDir(), "s3d.sqlite3")
+
+	const noncurrentVersion = 19
+	store := initDBVersion(t, fp, noncurrentVersion-1, log)
+	if _, err := store.db.Exec(`
+		INSERT INTO objects (bucket_id, name, version_id, seq, is_latest, content_md5, metadata, size, updated_at, filename) VALUES
+			(1, 'versioned', 'v1', 10, FALSE, x'00', '{}', 5, 100, 'v1.dat'),
+			(1, 'versioned', 'v2', 11, FALSE, x'00', '{}', 5, 200, 'v2.dat'),
+			(1, 'versioned', 'v3', 12, TRUE, x'00', '{}', 5, 300, 'v3.dat')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	migrated, err := OpenDatabase(fp, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer migrated.Close()
+
+	stamp := func(version string) sql.NullInt64 {
+		t.Helper()
+		var at sql.NullInt64
+		if err := migrated.db.QueryRow(`SELECT noncurrent_at FROM objects WHERE name = 'versioned' AND version_id = ?`, version).Scan(&at); err != nil {
+			t.Fatal(err)
+		}
+		return at
+	}
+	if at := stamp("v1"); !at.Valid || at.Int64 != 200 {
+		t.Fatalf("expected v1 stamped at its successor's write, got %v", at)
+	} else if at := stamp("v2"); !at.Valid || at.Int64 != 300 {
+		t.Fatalf("expected v2 stamped at its successor's write, got %v", at)
+	} else if at := stamp("v3"); at.Valid {
+		t.Fatalf("expected the current version unstamped, got %v", at)
+	}
+}
+
+// TestMigrationUserNameCase verifies the migration making user names unique
+// regardless of case refuses a database holding names that differ only in case
+// and leaves it untouched, and that it applies once they are resolved.
+func TestMigrationUserNameCase(t *testing.T) {
+	log := zaptest.NewLogger(t)
+	fp := filepath.Join(t.TempDir(), "s3d.sqlite3")
+
+	const userNameCaseVersion = 20
+	store := initDBVersion(t, fp, userNameCaseVersion-1, log)
+	if _, err := store.db.Exec(`INSERT INTO users (name) VALUES ('Carol'), ('carol'), ('dave')`); err != nil {
+		t.Fatal(err)
+	}
+
+	// the conflicting names are reported and the database stays at the
+	// previous version
+	if err := store.init(userNameCaseVersion); err == nil || !strings.Contains(err.Error(), "Carol, carol") {
+		t.Fatalf("expected the conflicting names to be reported, got %v", err)
+	} else if version := getDBVersion(store.db); version != userNameCaseVersion-1 {
+		t.Fatalf("expected version %d, got %d", userNameCaseVersion-1, version)
+	}
+
+	if _, err := store.db.Exec(`DELETE FROM users WHERE name = 'carol'`); err != nil {
+		t.Fatal(err)
+	} else if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	migrated, err := OpenDatabase(fp, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer migrated.Close()
+
+	if err := migrated.CreateUser("CAROL"); !errors.Is(err, s3.ErrUserAlreadyExists) {
+		t.Fatal("expected ErrUserAlreadyExists", err)
+	} else if err := migrated.CreateAccessKey("DAVE", "AKID", "secret"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestMigrationMultipartUploadTags checks that tags given when creating a
+// multipart upload carry over to the completed object after the migration.
+func TestMigrationMultipartUploadTags(t *testing.T) {
+	log := zaptest.NewLogger(t)
+	fp := filepath.Join(t.TempDir(), "s3d.sqlite3")
+
+	const multipartTagsVersion = 21
+	store := initDBVersion(t, fp, multipartTagsVersion-1, log)
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	migrated, err := OpenDatabase(fp, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer migrated.Close()
+
+	uploadID := s3.NewUploadID()
+	tags := s3.TagSet{{Key: "project", Value: "one"}}
+	if err := migrated.CreateMultipartUpload(1, "obj", uploadID, nil, tags, nil, objects.MultipartChecksum{}); err != nil {
+		t.Fatal(err)
+	} else if _, _, err := migrated.AddMultipartPart(1, "obj", uploadID, "part1", 1, frand.Entropy128(), 10, nil); err != nil {
+		t.Fatal(err)
+	}
+	_, parts, err := migrated.MultipartParts(1, "obj", uploadID)
+	if err != nil {
+		t.Fatal(err)
+	} else if _, _, _, err := migrated.CompleteMultipartUpload(1, "obj", uploadID, parts, nil, s3.ObjectPreconditions{}); err != nil {
+		t.Fatal(err)
+	} else if tagging, err := migrated.GetObjectTagging(1, "obj", s3.NoVersion()); err != nil {
+		t.Fatal(err)
+	} else if !reflect.DeepEqual(tagging.Tags, tags) {
+		t.Fatalf("expected tags %v, got %v", tags, tagging.Tags)
 	}
 }

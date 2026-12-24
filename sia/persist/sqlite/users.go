@@ -3,11 +3,10 @@ package sqlite
 import (
 	"database/sql"
 	"errors"
-	"fmt"
+	"strings"
 
 	"github.com/SiaFoundation/s3d/s3"
 	"github.com/SiaFoundation/s3d/s3/s3errs"
-	"github.com/SiaFoundation/s3d/sia"
 )
 
 // userIDForAccessKey returns the database ID of the user associated with the
@@ -21,14 +20,16 @@ func userIDForAccessKey(tx *txn, accessKeyID string) (int64, error) {
 	return uid, err
 }
 
-// CreateUser creates a new user with the given name.
+// CreateUser creates a new user with the given name. Names are unique
+// regardless of case, like AWS IAM user names, and the case it was created
+// with is kept.
 func (s *Store) CreateUser(name string) error {
 	// a user's name is its S3 user ID
-	if name == s3.AnonymousUserID {
-		return sia.ErrReservedUserName
+	if strings.EqualFold(name, s3.AnonymousUserID) {
+		return s3.ErrReservedUserName
 	}
 	return s.transaction(func(tx *txn) error {
-		res, err := tx.Exec("INSERT INTO users (name) VALUES ($1) ON CONFLICT (name) DO NOTHING", name)
+		res, err := tx.Exec("INSERT INTO users (name) VALUES ($1) ON CONFLICT DO NOTHING", name)
 		if err != nil {
 			return err
 		}
@@ -36,21 +37,21 @@ func (s *Store) CreateUser(name string) error {
 		if err != nil {
 			return err
 		} else if n == 0 {
-			return sia.ErrUserAlreadyExists
+			return s3.ErrUserAlreadyExists
 		}
 		return nil
 	})
 }
 
-// DeleteUser deletes the user with the given name. Access keys belonging to
-// the user are deleted via cascade. Returns an error if the user owns any
-// buckets.
+// DeleteUser deletes the user with the given name, matched regardless of
+// case. Access keys belonging to the user are deleted via cascade. Returns an
+// error if the user owns any buckets.
 func (s *Store) DeleteUser(name string) error {
 	return s.transaction(func(tx *txn) error {
 		var userID int64
-		err := tx.QueryRow("SELECT id FROM users WHERE name = $1", name).Scan(&userID)
+		err := tx.QueryRow("SELECT id FROM users WHERE name = $1 COLLATE NOCASE", name).Scan(&userID)
 		if errors.Is(err, sql.ErrNoRows) {
-			return sia.ErrUserNotFound
+			return s3.ErrUserNotFound
 		} else if err != nil {
 			return err
 		}
@@ -59,7 +60,7 @@ func (s *Store) DeleteUser(name string) error {
 		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM buckets WHERE user_id = $1)", userID).Scan(&hasBuckets); err != nil {
 			return err
 		} else if hasBuckets {
-			return fmt.Errorf("user %q still owns buckets", name)
+			return s3.ErrUserHasBuckets
 		}
 
 		_, err = tx.Exec("DELETE FROM users WHERE id = $1", userID)
@@ -69,7 +70,7 @@ func (s *Store) DeleteUser(name string) error {
 
 // ListUsers returns the names of all users.
 func (s *Store) ListUsers() ([]string, error) {
-	var users []string
+	users := []string{}
 	err := s.transaction(func(tx *txn) error {
 		users = users[:0]
 		rows, err := tx.Query("SELECT name FROM users ORDER BY name ASC")
@@ -94,9 +95,9 @@ func (s *Store) ListUsers() ([]string, error) {
 func (s *Store) CreateAccessKey(userName, accessKeyID, secretKey string) error {
 	return s.transaction(func(tx *txn) error {
 		var userID int64
-		err := tx.QueryRow("SELECT id FROM users WHERE name = $1", userName).Scan(&userID)
+		err := tx.QueryRow("SELECT id FROM users WHERE name = $1 COLLATE NOCASE", userName).Scan(&userID)
 		if errors.Is(err, sql.ErrNoRows) {
-			return sia.ErrUserNotFound
+			return s3.ErrUserNotFound
 		} else if err != nil {
 			return err
 		}
@@ -109,7 +110,7 @@ func (s *Store) CreateAccessKey(userName, accessKeyID, secretKey string) error {
 		if err != nil {
 			return err
 		} else if n == 0 {
-			return sia.ErrAccessKeyAlreadyExists
+			return s3.ErrAccessKeyAlreadyExists
 		}
 		return nil
 	})
@@ -126,7 +127,7 @@ func (s *Store) DeleteAccessKey(accessKeyID string) error {
 		if err != nil {
 			return err
 		} else if n == 0 {
-			return fmt.Errorf("access key %q not found", accessKeyID)
+			return s3.ErrAccessKeyNotFound
 		}
 		return nil
 	})
@@ -134,8 +135,8 @@ func (s *Store) DeleteAccessKey(accessKeyID string) error {
 
 // ListAccessKeys returns all access keys for the given user. If userName is
 // nil, all access keys are returned.
-func (s *Store) ListAccessKeys(userName *string) ([]sia.AccessKeyInfo, error) {
-	var keys []sia.AccessKeyInfo
+func (s *Store) ListAccessKeys(userName *string) ([]s3.AccessKeyMetadata, error) {
+	keys := []s3.AccessKeyMetadata{}
 	err := s.transaction(func(tx *txn) error {
 		keys = keys[:0]
 
@@ -143,16 +144,16 @@ func (s *Store) ListAccessKeys(userName *string) ([]sia.AccessKeyInfo, error) {
 		var err error
 		if userName == nil {
 			r, err = tx.Query(`
-				SELECT ak.access_key_id, ak.secret_key, u.name
+				SELECT ak.access_key_id, u.name
 				FROM access_keys ak
 				INNER JOIN users u ON ak.user_id = u.id
 				ORDER BY u.name ASC, ak.access_key_id ASC`)
 		} else {
 			r, err = tx.Query(`
-				SELECT ak.access_key_id, ak.secret_key, u.name
+				SELECT ak.access_key_id, u.name
 				FROM access_keys ak
 				INNER JOIN users u ON ak.user_id = u.id
-				WHERE u.name = $1
+				WHERE u.name = $1 COLLATE NOCASE
 				ORDER BY ak.access_key_id ASC`, *userName)
 		}
 		if err != nil {
@@ -161,8 +162,8 @@ func (s *Store) ListAccessKeys(userName *string) ([]sia.AccessKeyInfo, error) {
 		defer r.Close()
 
 		for r.Next() {
-			var k sia.AccessKeyInfo
-			if err := r.Scan(&k.AccessKeyID, &k.SecretKey, &k.UserName); err != nil {
+			var k s3.AccessKeyMetadata
+			if err := r.Scan(&k.AccessKeyID, &k.UserName); err != nil {
 				return err
 			}
 			keys = append(keys, k)
@@ -175,7 +176,7 @@ func (s *Store) ListAccessKeys(userName *string) ([]sia.AccessKeyInfo, error) {
 // LoadSecret returns the secret key for the given access key ID and the name
 // of the user it belongs to.
 func (s *Store) LoadSecret(accessKeyID string) (secret, userName string, err error) {
-	err = s.transaction(func(tx *txn) error {
+	err = s.readTransaction(func(tx *txn) error {
 		return tx.QueryRow(`
 			SELECT ak.secret_key, u.name FROM access_keys ak
 			INNER JOIN users u ON u.id = ak.user_id

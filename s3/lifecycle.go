@@ -2,7 +2,9 @@ package s3
 
 import (
 	"encoding/hex"
+	"encoding/xml"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -52,6 +54,11 @@ func (r LifecycleRule) EffectiveSizeRange() (greaterThan, lessThan *int64) {
 	return r.Filter.ObjectSizeGreaterThan, r.Filter.ObjectSizeLessThan
 }
 
+// EffectiveTags returns every tag the rule's filter requires.
+func (r LifecycleRule) EffectiveTags() TagSet {
+	return r.Filter.tags()
+}
+
 // matchesSize reports whether an object of the given size falls within the
 // rule's exclusive size bounds. A negative size is unknown and matches only a
 // rule carrying no size bound.
@@ -87,6 +94,31 @@ func (e *LifecycleExpiration) ExpiryCutoff(now time.Time, dayDuration time.Durat
 	return time.Time{}, false
 }
 
+// NoncurrentCutoff returns the cutoff time for noncurrent version expiration
+// relative to now. Versions that became noncurrent at or before the cutoff are
+// expired. dayDuration is the wall-clock duration treated as a single "day".
+func (e *LifecycleNoncurrentVersionExpiration) NoncurrentCutoff(now time.Time, dayDuration time.Duration) time.Time {
+	if e.NoncurrentDays == 0 {
+		return now
+	}
+	return daysCutoff(now, e.NoncurrentDays, dayDuration)
+}
+
+// Retain returns how many newer noncurrent versions must exist before a version
+// expires, or 0 when the rule bounds only the age.
+func (e *LifecycleNoncurrentVersionExpiration) Retain() int {
+	if e.NewerNoncurrentVersions == nil {
+		return 0
+	}
+	return *e.NewerNoncurrentVersions
+}
+
+// ExpiresDeleteMarkers reports whether the expiration removes delete markers
+// left as the last version of their key.
+func (e *LifecycleExpiration) ExpiresDeleteMarkers() bool {
+	return e != nil && e.ExpiredObjectDeleteMarker != nil && *e.ExpiredObjectDeleteMarker
+}
+
 // AbortCutoff returns the cutoff time for aborting incomplete multipart
 // uploads relative to now. Uploads initiated at or before the cutoff are
 // aborted. dayDuration is the wall-clock duration treated as a single "day".
@@ -99,6 +131,10 @@ func (a *AbortIncompleteMultipartUpload) AbortCutoff(now time.Time, dayDuration 
 // the current UTC day so the full window is honored. A shortened dayDuration
 // (used by tests) drops the calendar anchoring for a flat now-minus-window.
 func daysCutoff(now time.Time, days int, dayDuration time.Duration) time.Time {
+	// an overflowing window wraps to a cutoff in the future, expiring everything
+	if dayDuration <= 0 || int64(days) > int64(math.MaxInt64)/int64(dayDuration) {
+		return time.Time{}
+	}
 	window := time.Duration(days) * dayDuration
 	if dayDuration == 24*time.Hour {
 		return startOfDayUTC(now).Add(-window)
@@ -152,17 +188,17 @@ func ceilToMidnightUTC(t time.Time) time.Time {
 }
 
 // ExpirationHeader returns the x-amz-expiration response header value for an
-// object with the given key, size and last-modified time, or "" if no enabled
-// expiration rule applies. When several rules match, the soonest expiration
-// wins.
-func (c LifecycleConfiguration) ExpirationHeader(objectKey string, size int64, lastModified time.Time) string {
+// object with the given key, size, last-modified time and tags, or "" if no
+// enabled expiration rule applies. When several rules match, the soonest
+// expiration wins.
+func (c LifecycleConfiguration) ExpirationHeader(objectKey string, size int64, lastModified time.Time, tags TagSet) string {
 	var (
 		soonest time.Time
 		ruleID  string
 		found   bool
 	)
 	for _, rule := range c.Rules {
-		if !rule.Enabled() || !strings.HasPrefix(objectKey, rule.EffectivePrefix()) || !rule.matchesSize(size) {
+		if !rule.Enabled() || !strings.HasPrefix(objectKey, rule.EffectivePrefix()) || !rule.matchesSize(size) || !rule.EffectiveTags().Matches(tags) {
 			continue
 		}
 		expiry, ok := rule.Expiration.expiryDate(lastModified)
@@ -242,10 +278,10 @@ func (r LifecycleRule) Validate() error {
 		return fmt.Errorf("rule must specify a Prefix or Filter: %w", s3errs.ErrMalformedXML)
 	} else if err := r.Filter.validate(); err != nil {
 		return err
-	} else if len(r.Transitions) > 0 || len(r.NoncurrentVersionTransitions) > 0 || r.NoncurrentVersionExpiration != nil {
-		return fmt.Errorf("transition and noncurrent-version lifecycle actions are not supported: %w", s3errs.ErrNotImplemented)
-	} else if r.Expiration == nil && r.AbortIncompleteMultipartUpload == nil {
-		return fmt.Errorf("rule must specify at least one action: %w", s3errs.ErrMalformedXML)
+	} else if len(r.Transitions) > 0 || len(r.NoncurrentVersionTransitions) > 0 {
+		return fmt.Errorf("transition lifecycle actions are not supported: %w", s3errs.ErrNotImplemented)
+	} else if r.Expiration == nil && r.AbortIncompleteMultipartUpload == nil && r.NoncurrentVersionExpiration == nil {
+		return fmt.Errorf("rule must specify at least one action: %w", s3errs.ErrInvalidRequestLifecycleAction)
 	}
 
 	if e := r.Expiration; e != nil {
@@ -263,18 +299,45 @@ func (r LifecycleRule) Validate() error {
 				// S3 requires expiration dates to be at midnight UTC.
 				return fmt.Errorf("expiration Date must be at midnight UTC: %w", s3errs.ErrInvalidArgument)
 			}
-		} else if e.ExpiredObjectDeleteMarker != nil {
-			return fmt.Errorf("ExpiredObjectDeleteMarker lifecycle expiration is not supported: %w", s3errs.ErrNotImplemented)
 		} else if e.Days == 0 && e.ExpiredObjectDeleteMarker == nil {
 			return fmt.Errorf("expiration Days must be a positive integer: %w", s3errs.ErrInvalidArgument)
+		}
+	}
+	if e := r.NoncurrentVersionExpiration; e != nil {
+		if e.NoncurrentDays < 0 {
+			return fmt.Errorf("NoncurrentDays must be a positive integer: %w", s3errs.ErrInvalidArgumentNoncurrentDays)
+		} else if e.NoncurrentDays == 0 && e.NewerNoncurrentVersions == nil {
+			return fmt.Errorf("noncurrent version expiration must specify NoncurrentDays or NewerNoncurrentVersions: %w", s3errs.ErrInvalidArgumentNoncurrentDays)
+		} else if v := e.NewerNoncurrentVersions; v != nil {
+			if *v < 1 || *v > NewerNoncurrentVersionsLimit {
+				return fmt.Errorf("NewerNoncurrentVersions must be between 1 and %d: %w", NewerNoncurrentVersionsLimit, s3errs.ErrInvalidArgument)
+			} else if r.Filter == nil {
+				// S3 requires a Filter whenever a version count is retained.
+				return fmt.Errorf("NewerNoncurrentVersions requires a Filter: %w", s3errs.ErrInvalidRequest)
+			}
 		}
 	}
 	if a := r.AbortIncompleteMultipartUpload; a != nil {
 		if a.DaysAfterInitiation <= 0 {
 			return fmt.Errorf("DaysAfterInitiation must be a positive integer: %w", s3errs.ErrMalformedXML)
+		} else if len(r.EffectiveTags()) > 0 {
+			return fmt.Errorf("AbortIncompleteMultipartUpload cannot use tag filters: %w", s3errs.ErrInvalidRequest)
 		} else if r.Filter.hasSizeBounds() {
 			return fmt.Errorf("AbortIncompleteMultipartUpload cannot be specified with object size filters: %w", s3errs.ErrInvalidRequest)
 		}
+	}
+	return nil
+}
+
+// tags returns every tag the filter requires, from its Tag or its And
+// operator.
+func (f *LifecycleFilter) tags() TagSet {
+	if f == nil {
+		return nil
+	} else if f.Tag != nil {
+		return TagSet{*f.Tag}
+	} else if f.And != nil {
+		return f.And.Tags
 	}
 	return nil
 }
@@ -289,16 +352,33 @@ func (f *LifecycleFilter) hasSizeBounds() bool {
 	return f.And != nil && (f.And.ObjectSizeGreaterThan != nil || f.And.ObjectSizeLessThan != nil)
 }
 
-// validate rejects filter predicates that this server cannot honor. Filtering
-// by tag is unsupported, and silently ignoring such a predicate would cause a
-// rule to match more objects than intended, so we reject it outright.
+// UnmarshalXML rejects sibling Tag elements, which decoding directly into Tag
+// would silently collapse into the last one.
+func (f *LifecycleFilter) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	type filter LifecycleFilter
+	var decoded struct {
+		filter
+		Tags TagSet `xml:"Tag"`
+	}
+	if err := d.DecodeElement(&decoded, &start); err != nil {
+		return err
+	} else if len(decoded.Tags) > 1 {
+		return fmt.Errorf("multiple lifecycle tags must be wrapped in And: %w", s3errs.ErrMalformedXML)
+	}
+	*f = LifecycleFilter(decoded.filter)
+	if len(decoded.Tags) == 1 {
+		f.Tag = &decoded.Tags[0]
+	}
+	return nil
+}
+
+// validate checks lifecycle predicates, including unique tag keys.
 func (f *LifecycleFilter) validate() error {
 	if f == nil {
 		return nil
-	} else if f.Tag != nil {
-		return fmt.Errorf("tag lifecycle filters are not supported: %w", s3errs.ErrNotImplemented)
-	} else if f.And != nil && len(f.And.Tags) > 0 {
-		return fmt.Errorf("tag lifecycle filters are not supported: %w", s3errs.ErrNotImplemented)
+	}
+	if err := f.tags().validate(objectTagLimits); err != nil {
+		return err
 	}
 
 	if f.Prefix != nil && f.And != nil {
@@ -306,6 +386,9 @@ func (f *LifecycleFilter) validate() error {
 	}
 
 	predicates := 0
+	if f.Tag != nil {
+		predicates++
+	}
 	if f.Prefix != nil && *f.Prefix != "" {
 		predicates++
 	}
@@ -317,7 +400,7 @@ func (f *LifecycleFilter) validate() error {
 	}
 	if f.And != nil {
 		predicates++
-		if f.And.Prefix == nil && f.And.ObjectSizeGreaterThan == nil && f.And.ObjectSizeLessThan == nil {
+		if f.And.Prefix == nil && f.And.ObjectSizeGreaterThan == nil && f.And.ObjectSizeLessThan == nil && len(f.And.Tags) == 0 {
 			return fmt.Errorf("lifecycle And filter must contain a supported predicate: %w", s3errs.ErrMalformedXML)
 		}
 		if err := validateSizeRange(f.And.ObjectSizeGreaterThan, f.And.ObjectSizeLessThan); err != nil {
@@ -338,7 +421,7 @@ func validateSizeRange(greaterThan, lessThan *int64) error {
 	} else if lessThan != nil && *lessThan < 0 {
 		return fmt.Errorf("ObjectSizeLessThan must not be negative: %w", s3errs.ErrInvalidArgument)
 	} else if greaterThan != nil && lessThan != nil && *greaterThan >= *lessThan {
-		return fmt.Errorf("ObjectSizeGreaterThan must be less than ObjectSizeLessThan: %w", s3errs.ErrInvalidArgument)
+		return fmt.Errorf("ObjectSizeGreaterThan must be less than ObjectSizeLessThan: %w", s3errs.ErrInvalidRequestLifecycleSize)
 	}
 	return nil
 }
@@ -365,7 +448,7 @@ func (s *s3) putBucketLifecycle(w http.ResponseWriter, r *http.Request, access *
 	s.logger.Debug("putting bucket lifecycle configuration", zap.String("bucket", access.bucket))
 
 	var config LifecycleConfiguration
-	if err := decodeXMLBody(r.Body, &config); err != nil {
+	if err := decodeDigestedXMLBody(r, true, &config); err != nil {
 		return err
 	}
 	if err := config.Validate(); err != nil {

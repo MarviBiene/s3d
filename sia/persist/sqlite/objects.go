@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/SiaFoundation/s3d/s3"
@@ -24,7 +25,8 @@ func claimCurrentSeq(tx *txn, bid int64, name string) (seq int64, err error) {
 	if err != nil {
 		return 0, err
 	}
-	_, err = tx.Exec(`UPDATE objects SET is_latest = FALSE WHERE bucket_id = $1 AND name = $2 AND is_latest = TRUE`, bid, name)
+	_, err = tx.Exec(`UPDATE objects SET is_latest = FALSE, noncurrent_at = $1 WHERE bucket_id = $2 AND name = $3 AND is_latest = TRUE`,
+		sqlTime(time.Now()), bid, name)
 	return seq, err
 }
 
@@ -60,39 +62,71 @@ func (s *Store) DiskUsage() (usage uint64, err error) {
 // filename is returned for cleanup if no longer referenced.
 func (s *Store) DeleteObject(bucket s3.BucketID, objectID s3.ObjectID, bypass bool) (versionID string, isDeleteMarker bool, orphan objects.OrphanedFile, _ error) {
 	err := s.transaction(func(tx *txn) error {
-		versionID, isDeleteMarker, orphan = "", false, objects.OrphanedFile{} // reset per attempt
-
 		bid, status, err := bucketIDAndVersioning(tx, bucket)
 		if err != nil {
 			return err
 		}
-
-		// a specific version ID permanently deletes exactly that version,
-		// independent of the bucket's versioning status.
-		if objectID.VersionID != nil {
-			version := *objectID.VersionID
-			res, err := deleteSpecificVersion(tx, bid, objectID.Key, version, objectID, bypass)
-			if errors.Is(err, sql.ErrNoRows) {
-				versionID = s3.FormatVersion(version) // idempotent: report as deleted
-				return nil
-			} else if err != nil {
-				return err
-			}
-			versionID, isDeleteMarker, orphan = res.reportVersionID, res.deleteMarker, res.orphanFile
-			return nil
-		}
-
-		// otherwise apply a versioning-aware delete to the current object.
-		res, err := deleteCurrentObject(tx, bid, objectID.Key, status, objectID)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil // nothing to delete; report success without a version
-		} else if err != nil {
-			return err
-		}
-		versionID, isDeleteMarker, orphan = res.reportVersionID, res.deleteMarker, res.orphanFile
-		return nil
+		versionID, isDeleteMarker, orphan, err = deleteObjectID(tx, bid, status, objectID, bypass)
+		return err
 	})
 	return versionID, isDeleteMarker, orphan, err
+}
+
+// DeleteObjects deletes every object as DeleteObject would, in a single
+// transaction, and reports each key's outcome in order. A key that fails to
+// delete leaves the others unaffected.
+func (s *Store) DeleteObjects(bucket s3.BucketID, objectIDs []s3.ObjectID, bypass bool) (results []objects.DeleteResult, err error) {
+	err = s.transaction(func(tx *txn) error {
+		results = make([]objects.DeleteResult, len(objectIDs))
+		bid, status, err := bucketIDAndVersioning(tx, bucket)
+		if err != nil {
+			return err
+		}
+		for i, objectID := range objectIDs {
+			if _, err := tx.Exec(`SAVEPOINT delete_object`); err != nil {
+				return err
+			}
+			var res objects.DeleteResult
+			res.VersionID, res.IsDeleteMarker, res.Orphan, res.Err = deleteObjectID(tx, bid, status, objectID, bypass)
+			if isBusyError(res.Err) {
+				return res.Err
+			} else if res.Err != nil {
+				if _, err := tx.Exec(`ROLLBACK TO delete_object`); err != nil {
+					return err
+				}
+			}
+			if _, err := tx.Exec(`RELEASE delete_object`); err != nil {
+				return err
+			}
+			results[i] = res
+		}
+		return nil
+	})
+	return
+}
+
+func deleteObjectID(tx *txn, bid int64, status string, objectID s3.ObjectID, bypass bool) (versionID string, isDeleteMarker bool, orphan objects.OrphanedFile, _ error) {
+	// a specific version ID permanently deletes exactly that version,
+	// independent of the bucket's versioning status.
+	if objectID.VersionID != nil {
+		version := *objectID.VersionID
+		res, err := deleteSpecificVersion(tx, bid, objectID.Key, version, objectID, bypass)
+		if errors.Is(err, sql.ErrNoRows) {
+			return s3.FormatVersion(version), false, objects.OrphanedFile{}, nil // idempotent: report as deleted
+		} else if err != nil {
+			return "", false, objects.OrphanedFile{}, err
+		}
+		return res.reportVersionID, res.deleteMarker, res.orphanFile, nil
+	}
+
+	// otherwise apply a versioning-aware delete to the current object.
+	res, err := deleteCurrentObject(tx, bid, objectID.Key, status, objectID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, objects.OrphanedFile{}, nil // nothing to delete; report success without a version
+	} else if err != nil {
+		return "", false, objects.OrphanedFile{}, err
+	}
+	return res.reportVersionID, res.deleteMarker, res.orphanFile, nil
 }
 
 // scanObjectAttrs scans the attributes preconditions are matched against,
@@ -170,12 +204,25 @@ func checkWritePreconditions(tx *txn, bid int64, name string, p s3.ObjectPrecond
 	return p.CheckWrite(&attrs)
 }
 
-// GetObject retrieves an object. An unspecified version returns the current
-// version (ErrNoSuchKey if the key has no versions); a specified version returns
-// that version (ErrNoSuchVersion if absent). The result may be a delete marker.
+// GetObject retrieves an object without its tag set. An unspecified version
+// returns the current version (ErrNoSuchKey if the key has no versions); a
+// specified version returns that version (ErrNoSuchVersion if absent). The
+// result may be a delete marker.
 func (s *Store) GetObject(bucket s3.BucketID, name string, version s3.VersionRequest, partNumber *int32) (*objects.Object, error) {
+	return s.resolveObject(bucket, name, version, partNumber, false)
+}
+
+// GetObjectWithTags is like GetObject but also returns the tag set of the
+// addressed version.
+func (s *Store) GetObjectWithTags(bucket s3.BucketID, name string, version s3.VersionRequest, partNumber *int32) (*objects.Object, error) {
+	return s.resolveObject(bucket, name, version, partNumber, true)
+}
+
+// resolveObject implements GetObject and GetObjectWithTags.
+func (s *Store) resolveObject(bucket s3.BucketID, name string, version s3.VersionRequest, partNumber *int32, withTags bool) (*objects.Object, error) {
 	var obj objects.Object
-	err := s.transaction(func(tx *txn) error {
+	err := s.readTransaction(func(tx *txn) error {
+		obj = objects.Object{} // reset if the transaction retries
 		bid, status, err := bucketIDAndVersioning(tx, bucket)
 		if err != nil {
 			return err
@@ -184,6 +231,20 @@ func (s *Store) GetObject(bucket s3.BucketID, name string, version s3.VersionReq
 			return err
 		}
 		obj.Versioned = status != ""
+		if obj.FileName != nil && obj.IsMultipart() {
+			parts, err := objectParts(tx, bid, name, obj.VersionID)
+			if err != nil {
+				return err
+			}
+			obj.Parts = parts
+		}
+		if withTags && !obj.IsDeleteMarker {
+			tags, err := objectTags(tx, bid, name, obj.VersionID)
+			if err != nil {
+				return err
+			}
+			obj.Tags = tags
+		}
 		return nil
 	})
 	if errors.Is(err, sql.ErrNoRows) {
@@ -252,36 +313,125 @@ func getObject(tx *txn, obj *objects.Object, bid int64, name string, version s3.
 	}
 
 	// part specified, return part info. the MD5 read is the object's, not the
-	// part's, because ContentMD5 and PartsCount are the object's ETag inputs
+	// part's, because ContentMD5 and PartsCount are the object's ETag inputs.
+	// the requested number is a position among the completed parts, since
+	// part_number keeps the upload's numbering the part file is stored under
+	// and a completion may have named a subset of the uploaded parts
 	var partObjID sql.Null[sqlHash256]
 	err := tx.QueryRow(`
-		SELECT o.filename, o.sia_object_id, o.metadata, o.updated_at, o.size, p.offset, p.content_length, o.content_md5
+		SELECT o.filename, o.sia_object_id, o.metadata, o.updated_at, o.size, p.offset, p.content_length, o.content_md5, p.checksum
 		FROM object_parts p
 		JOIN objects o ON o.bucket_id = p.bucket_id AND o.name = p.name AND o.version_id = p.version_id
-		WHERE o.bucket_id = $1 AND o.name = $2 AND o.version_id = $3 AND p.part_number = $4
-	`, bid, name, versionID, *partNumber).Scan(&obj.FileName, &partObjID, (*sqlMetaJSON)(&obj.Meta), (*sqlTime)(&obj.LastModified), &obj.Size, &obj.Offset, &obj.Length, (*sqlMD5)(&obj.ContentMD5))
+		WHERE o.bucket_id = $1 AND o.name = $2 AND o.version_id = $3
+		ORDER BY p.part_number
+		LIMIT 1 OFFSET $4
+	`, bid, name, versionID, *partNumber-1).Scan(&obj.FileName, &partObjID, (*sqlMetaJSON)(&obj.Meta), (*sqlTime)(&obj.LastModified), &obj.Size, &obj.Offset, &obj.Length, (*sqlMD5)(&obj.ContentMD5), &obj.PartChecksum)
 	if err != nil {
 		return err
 	}
 	return attachSiaObject(tx, obj, partObjID)
 }
 
-// attachSiaObject loads the sealed object referenced by objectID from the
-// normalized sia object tables and attaches it to obj. A null objectID leaves
-// obj untouched.
-func attachSiaObject(tx *txn, obj *objects.Object, objectID sql.Null[sqlHash256]) error {
+// ObjectAttributes returns the attributes of an object together with one page
+// of its parts, read in a single transaction. A nil page skips the parts and
+// reports no truncation, as does an object without an additional checksum.
+func (s *Store) ObjectAttributes(bucket s3.BucketID, name string, version s3.VersionRequest, page *s3.ListPartsPage) (*s3.ObjectAttributes, error) {
+	var attrs s3.ObjectAttributes
+	err := s.transaction(func(tx *txn) error {
+		attrs = s3.ObjectAttributes{} // reset per attempt
+
+		bid, status, err := bucketIDAndVersioning(tx, bucket)
+		if err != nil {
+			return err
+		}
+		attrs.Versioned = status != ""
+
+		var meta map[string]string
+		if version.Specified {
+			attrs.VersionID = version.ID
+			err = tx.QueryRow(`
+				SELECT parts_count, is_delete_marker, metadata, updated_at, size, content_md5
+				FROM objects
+				WHERE bucket_id = $1 AND name = $2 AND version_id = $3
+			`, bid, name, version.ID).Scan(&attrs.PartsCount, &attrs.IsDeleteMarker, (*sqlMetaJSON)(&meta), (*sqlTime)(&attrs.LastModified), &attrs.Size, (*sqlMD5)(&attrs.ContentMD5))
+		} else {
+			err = tx.QueryRow(`
+				SELECT version_id, parts_count, is_delete_marker, metadata, updated_at, size, content_md5
+				FROM objects
+				WHERE bucket_id = $1 AND name = $2 AND is_latest = TRUE
+			`, bid, name).Scan(&attrs.VersionID, &attrs.PartsCount, &attrs.IsDeleteMarker, (*sqlMetaJSON)(&meta), (*sqlTime)(&attrs.LastModified), &attrs.Size, (*sqlMD5)(&attrs.ContentMD5))
+		}
+		if err != nil {
+			return err
+		}
+		attrs.Checksum = s3.ObjectChecksumFromMeta(meta)
+		if !attrs.IsDeleteMarker {
+			attrs.Tags, err = objectTags(tx, bid, name, attrs.VersionID)
+			if err != nil {
+				return err
+			}
+		}
+		if page == nil || attrs.IsDeleteMarker || attrs.PartsCount == 0 || attrs.Checksum == nil {
+			return nil
+		}
+
+		// the page is taken by position, since part_number keeps the upload's
+		// numbering the part file is stored under and a completion may have
+		// named a subset of the uploaded parts
+		rows, err := tx.Query(`
+			SELECT content_length, checksum
+			FROM object_parts
+			WHERE bucket_id = $1 AND name = $2 AND version_id = $3
+			ORDER BY part_number ASC
+			LIMIT $4 OFFSET $5
+		`, bid, name, attrs.VersionID, page.MaxParts+1, page.PartNumberMarker)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+
+		for rows.Next() {
+			if int64(len(attrs.Parts)) >= page.MaxParts {
+				attrs.IsTruncated = true
+				break
+			}
+			part := s3.ObjectPart{PartNumber: page.PartNumberMarker + len(attrs.Parts) + 1}
+			if err := rows.Scan(&part.Size, &part.Checksum); err != nil {
+				return err
+			}
+			attrs.Parts = append(attrs.Parts, part)
+		}
+		return rows.Err()
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		if version.Specified {
+			return nil, s3errs.ErrNoSuchVersion
+		}
+		return nil, s3errs.ErrNoSuchKey
+	} else if err != nil {
+		return nil, err
+	}
+	return &attrs, nil
+}
+
+func attachSiaObject(tx *txn, obj *objects.Object, objectID sql.Null[sqlHash256]) (err error) {
+	obj.SiaObject, err = loadSiaObject(tx, objectID)
+	return err
+}
+
+// loadSiaObject returns the referenced sia object, nil for a null reference.
+func loadSiaObject(tx *txn, objectID sql.Null[sqlHash256]) (*objects.SiaObject, error) {
 	if !objectID.Valid {
-		return nil
+		return nil, nil
 	}
 	sealed, err := siaObject(tx, types.Hash256(objectID.V))
 	if err != nil {
-		return fmt.Errorf("failed to load sia object %v: %w", types.Hash256(objectID.V), err)
+		return nil, fmt.Errorf("failed to load sia object %v: %w", types.Hash256(objectID.V), err)
 	}
-	obj.SiaObject = &objects.SiaObject{
+	return &objects.SiaObject{
 		ID:     types.Hash256(objectID.V),
 		Sealed: sealed,
-	}
-	return nil
+	}, nil
 }
 
 // PutObject stores the object and returns the wire-encoded version ID to
@@ -303,7 +453,7 @@ func (s *Store) PutObject(bucket s3.BucketID, name string, opts objects.PutOptio
 		if err != nil {
 			return err
 		}
-		res, err := putObject(tx, bid, name, status, opts.ContentMD5, opts.Meta, opts.Length, 0, opts.FileName, nil, lock)
+		res, err := putObject(tx, bid, name, status, opts.ContentMD5, opts.Meta, opts.Tags, opts.Length, 0, opts.FileName, nil, lock)
 		versionID, orphan = res.reportVersionID, res.orphanFile
 		return err
 	})
@@ -376,11 +526,11 @@ func (s *Store) MarkObjectUploaded(bucket s3.BucketID, name, versionID string, c
 			return err
 		}
 		if _, err := tx.Exec(`
-			INSERT INTO unpinned_objects (sia_object_id, pin_before)
-			VALUES ($1, $2)
+			INSERT INTO unpinned_objects (sia_object_id, pin_before, next_attempt_at)
+			VALUES ($1, $2, $3)
 			ON CONFLICT (sia_object_id) DO UPDATE
 				SET pin_before = max(unpinned_objects.pin_before, excluded.pin_before)
-		`, sqlHash256(sealed.ID()), sqlTime(pinBefore)); err != nil {
+		`, sqlHash256(sealed.ID()), sqlTime(pinBefore), sqlTime(time.Now())); err != nil {
 			return err
 		}
 		if !exists {
@@ -675,8 +825,26 @@ func (s *Store) CopyObject(srcBucket s3.BucketID, srcName string, srcVersion s3.
 			srcVersionWire = s3.FormatVersion(srcInternalVersion)
 		}
 
+		// the caller was authorized against the source's tags outside this
+		// transaction
+		if opts.CopyTags {
+			srcTags, err := objectTags(tx, srcBid, srcName, srcInternalVersion)
+			if err != nil {
+				return s3.CopySourceError{Err: err}
+			} else if !slices.Equal(srcTags, opts.Tags) {
+				return s3.CopySourceError{Err: fmt.Errorf("the source's tags changed during the copy: %w", s3errs.ErrConditionalRequestConflict)}
+			}
+		}
+		obj.Tags = opts.Tags
 		if opts.Replace {
-			obj.Meta = opts.Meta
+			// the copy holds the same bytes, so the source's additional
+			// checksum survives a metadata replacement
+			checksum := s3.ObjectChecksumFromMeta(obj.Meta)
+			obj.Meta = make(map[string]string, len(opts.Meta))
+			maps.Copy(obj.Meta, opts.Meta)
+			if checksum != nil {
+				checksum.StoreInMeta(obj.Meta)
+			}
 		} else {
 			maps.Copy(obj.Meta, opts.Meta)
 		}
@@ -702,15 +870,18 @@ func (s *Store) CopyObject(srcBucket s3.BucketID, srcName string, srcVersion s3.
 				return err
 			}
 			_, err = tx.Exec(`
-				UPDATE objects SET seq = $1, metadata = $2, updated_at = $3, is_latest = TRUE
+				UPDATE objects SET seq = $1, metadata = $2, updated_at = $3, is_latest = TRUE, noncurrent_at = NULL
 				WHERE bucket_id = $4 AND name = $5 AND version_id = $6
 			`, seq, sqlMetaJSON(obj.Meta), sqlTime(time.Now()), dstBid, dstName, srcInternalVersion)
+			if err != nil {
+				return err
+			}
 			obj.VersionID = srcInternalVersion
 			versionID = reportedWriteVersion(dstStatus, srcInternalVersion)
-			return err
+			return setObjectTags(tx, dstBid, dstName, srcInternalVersion, obj.Tags)
 		}
 
-		res, err := putObject(tx, dstBid, dstName, dstStatus, obj.ContentMD5, obj.Meta, obj.Length, obj.PartsCount, obj.FileName, obj.SiaObject, lock)
+		res, err := putObject(tx, dstBid, dstName, dstStatus, obj.ContentMD5, obj.Meta, obj.Tags, obj.Length, obj.PartsCount, obj.FileName, obj.SiaObject, lock)
 		if err != nil {
 			return err
 		}
@@ -719,8 +890,8 @@ func (s *Store) CopyObject(srcBucket s3.BucketID, srcName string, srcVersion s3.
 
 		if obj.PartsCount > 0 {
 			_, err = tx.Exec(`
-				INSERT INTO object_parts (bucket_id, name, version_id, part_number, filename, content_md5, content_length, offset)
-				SELECT $1, $2, $3, part_number, filename, content_md5, content_length, offset
+				INSERT INTO object_parts (bucket_id, name, version_id, part_number, filename, content_md5, content_length, offset, checksum)
+				SELECT $1, $2, $3, part_number, filename, content_md5, content_length, offset, checksum
 				FROM object_parts
 				WHERE bucket_id = $4 AND name = $5 AND version_id = $6
 			`, dstBid, dstName, dstVersion, srcBid, srcName, srcInternalVersion)
@@ -753,35 +924,42 @@ func (s *Store) CopyObject(srcBucket s3.BucketID, srcName string, srcVersion s3.
 }
 
 // ObjectPartsByName returns the parts for a completed multipart object. It is
-// used by the upload loop and when reading completed multipart objects.
+// used by the upload loop.
 func (s *Store) ObjectPartsByName(bucket s3.BucketID, name, versionID string) ([]objects.Part, error) {
 	var parts []objects.Part
-	err := s.transaction(func(tx *txn) error {
-		parts = parts[:0] // reuse same slice if transaction retries
+	err := s.readTransaction(func(tx *txn) error {
 		bid, err := existingBucketID(tx, bucket)
 		if err != nil {
 			return err
 		}
-		rows, err := tx.Query(`
-			SELECT part_number, filename, content_length, content_md5
-			FROM object_parts
-			WHERE bucket_id = $1 AND name = $2 AND version_id = $3
-			ORDER BY part_number
-		`, bid, name, versionID)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var p objects.Part
-			if err := rows.Scan(&p.PartNumber, &p.Filename, &p.Size, (*sqlMD5)(&p.ContentMD5)); err != nil {
-				return err
-			}
-			parts = append(parts, p)
-		}
-		return rows.Err()
+		parts, err = objectParts(tx, bid, name, versionID)
+		return err
 	})
 	return parts, err
+}
+
+// objectParts returns the parts of a completed multipart object in part order.
+func objectParts(tx *txn, bid int64, name, versionID string) ([]objects.Part, error) {
+	rows, err := tx.Query(`
+		SELECT part_number, filename, content_length, content_md5
+		FROM object_parts
+		WHERE bucket_id = $1 AND name = $2 AND version_id = $3
+		ORDER BY part_number
+	`, bid, name, versionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var parts []objects.Part
+	for rows.Next() {
+		var p objects.Part
+		if err := rows.Scan(&p.PartNumber, &p.Filename, &p.Size, (*sqlMD5)(&p.ContentMD5)); err != nil {
+			return nil, err
+		}
+		parts = append(parts, p)
+	}
+	return parts, rows.Err()
 }
 
 // ObjectsCursor returns the cursor for resuming object event syncing.
@@ -942,15 +1120,25 @@ type deletedRow struct {
 // deleted row. found is false when no such row exists (the returned row is
 // then the zero value). It does not orphan the row's data; callers pass the
 // returned row to orphanDeleted for that.
-func deleteObject(tx *txn, bid int64, name string, version string, bypass bool) (row deletedRow, found bool, _ error) {
+func deleteObject(tx *txn, bid int64, name string, version string, bypass bool) (deletedRow, bool, error) {
 	if err := checkObjectLock(tx, bid, name, version, bypass); err != nil {
 		return deletedRow{}, false, err
 	}
-	return deleteObjectRow(tx, bid, name, version)
+	return deleteObjectRow(tx, bid, name, version, true)
+}
+
+// deleteNullVersion deletes the null version of (bid, name) for a caller that
+// writes its replacement in the same transaction, leaving the preceding
+// version noncurrent rather than promoting it.
+func deleteNullVersion(tx *txn, bid int64, name string) (deletedRow, bool, error) {
+	if err := checkObjectLock(tx, bid, name, nullVersion, false); err != nil {
+		return deletedRow{}, false, err
+	}
+	return deleteObjectRow(tx, bid, name, nullVersion, false)
 }
 
 // deleteObjectRow removes the version regardless of its object lock.
-func deleteObjectRow(tx *txn, bid int64, name string, version string) (row deletedRow, found bool, _ error) {
+func deleteObjectRow(tx *txn, bid int64, name string, version string, promote bool) (row deletedRow, found bool, _ error) {
 	var id sql.Null[sqlHash256]
 	var wasLatest bool
 	err := tx.QueryRow(`
@@ -964,9 +1152,9 @@ func deleteObjectRow(tx *txn, bid int64, name string, version string) (row delet
 	}
 	// removing the current version promotes the next-highest seq to current
 	// (a no-op when no versions remain).
-	if wasLatest {
+	if promote && wasLatest {
 		if _, err := tx.Exec(`
-			UPDATE objects SET is_latest = TRUE
+			UPDATE objects SET is_latest = TRUE, noncurrent_at = NULL
 			WHERE bucket_id = $1 AND name = $2
 			  AND seq = (SELECT MAX(seq) FROM objects WHERE bucket_id = $3 AND name = $4)`,
 			bid, name, bid, name); err != nil {
@@ -1155,7 +1343,7 @@ func (s *Store) ListObjects(bucket s3.BucketID, prefix s3.Prefix, page s3.ListOb
 	}
 
 	const maxObjsPerQuery = 100
-	err = s.transaction(func(tx *txn) error {
+	err = s.readTransaction(func(tx *txn) error {
 		*result = *s3.NewObjectsListResult(page.MaxKeys) // reset per transaction attempt
 
 		bid, err := existingBucketID(tx, bucket)
@@ -1321,7 +1509,7 @@ func (s *Store) ListObjectVersions(bucket s3.BucketID, prefix s3.Prefix, page s3
 	result := s3.NewObjectVersionsListResult(page.MaxKeys)
 
 	const maxRowsPerQuery = 100
-	err := s.transaction(func(tx *txn) error {
+	err := s.readTransaction(func(tx *txn) error {
 		*result = *s3.NewObjectVersionsListResult(page.MaxKeys) // reset per attempt
 
 		bid, err := existingBucketID(tx, bucket)

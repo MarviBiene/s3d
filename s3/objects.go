@@ -1,9 +1,13 @@
 package s3
 
 import (
+	"bytes"
+	"crypto/md5"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -26,6 +30,7 @@ type Object struct {
 	ContentMD5   [16]byte
 	LastModified time.Time
 	Metadata     map[string]string
+	Tags         TagSet
 	Range        *ObjectRange
 	Size         int64
 
@@ -43,6 +48,10 @@ type Object struct {
 	// PartsCount will be set for objects that are multipart uploads, but only
 	// if a multipart part number is specified.
 	PartsCount *int32
+
+	// PartChecksum is the digest of the part a part number selected, nil when
+	// the read named no part or the part carries none.
+	PartChecksum []byte
 
 	// ObjectLock is the version's lock state, nil when it carries none.
 	ObjectLock *ObjectLockState
@@ -149,6 +158,7 @@ type PutObjectResult struct {
 // and return an error if they don't match.
 type PutObjectOptions struct {
 	Meta map[string]string
+	Tags TagSet
 
 	// ContentLength is the exact number of bytes to read from the object data.
 	// It is negative when the length is not declared ahead of the read, which
@@ -194,10 +204,13 @@ func (c RequestChecksum) NewHash() hash.Hash {
 // CopyObjectOptions contains options for a CopyObject operation.
 //
 // Meta is the metadata to apply to the copy, replacing the source's when
-// Replace is set and merged into it otherwise.
+// Replace is set and merged into it otherwise. Tags are the copy's tags, taken
+// from the request, or from the source when CopyTags is set.
 type CopyObjectOptions struct {
 	Meta                     map[string]string
 	Replace                  bool
+	Tags                     TagSet
+	CopyTags                 bool
 	SourcePreconditions      ObjectPreconditions
 	DestinationPreconditions ObjectPreconditions
 
@@ -224,11 +237,9 @@ func (e CopySourceError) Unwrap() error {
 
 var unsupportedObjectSubresources = map[string]struct{}{
 	"acl":          {},
-	"attributes":   {},
 	"renameObject": {},
 	"restore":      {},
 	"select":       {},
-	"tagging":      {},
 	"torrent":      {},
 }
 
@@ -242,7 +253,9 @@ func (s *s3) routeObject(r *http.Request, object string) (operation, error) {
 	}
 
 	if r.Method == http.MethodPut {
-		return operation{action: actionPutObject, serve: func(w http.ResponseWriter, r *http.Request, access *bucketAccess) error {
+		// a copy's tags may be its source's, which only its handler knows
+		_, copies := r.Header["X-Amz-Copy-Source"]
+		return operation{action: actionPutObject, bodyConditions: copies, headerTagConditions: !copies, serve: func(w http.ResponseWriter, r *http.Request, access *bucketAccess) error {
 			return s.putObject(w, r, access, object)
 		}}, nil
 	}
@@ -268,27 +281,56 @@ func (s *s3) copyObject(w http.ResponseWriter, r *http.Request, dst *bucketAcces
 		return err
 	}
 
+	directive := r.Header.Get(HeaderTaggingDirective)
+	if directive != "" && directive != TaggingDirectiveCopy && directive != TaggingDirectiveReplace {
+		return fmt.Errorf("unknown tagging directive %q: %w", directive, s3errs.ErrInvalidArgument)
+	}
+
+	// S3 spells the directives in uppercase and refuses any other value
+	var replace bool
+	switch r.Header.Get("x-amz-metadata-directive") {
+	case "", "COPY":
+	case "REPLACE":
+		replace = true
+	default:
+		return s3errs.ErrInvalidArgumentMetadataDirective
+	}
+
 	// copying to the same key without REPLACE is not allowed, unless a specific
-	// source version is addressed (a version restore).
-	replace := r.Header.Get("x-amz-metadata-directive") == "REPLACE"
+	// source version is addressed (a version restore). Replacing only the tags
+	// does not count.
 	if srcBucket == dstBucket && srcObject == dstObject && !replace && !srcVersion.Specified {
 		return s3errs.ErrInvalidRequest
 	}
 
-	src, err := s.authorizeCopySource(r, dst, srcBucket, srcObject, srcVersion)
+	copyTags := directive != TaggingDirectiveReplace
+	src, err := s.authorizeCopySource(r, dst, srcBucket, srcObject, srcVersion, copyTags)
 	if err != nil {
 		return err
 	}
 
-	result, err := s.backend.CopyObject(r.Context(), src.bucketID, srcObject, srcVersion, dst.bucketID, dstObject, CopyObjectOptions{
+	tags := src.tags
+	if !copyTags {
+		tags, err = requestTags(r.Header)
+		if err != nil {
+			return err
+		}
+	}
+	if err := dst.assertWriteAllowed(dstObject, tags); err != nil {
+		return err
+	}
+
+	result, err := s.backend.CopyObject(r.Context(), src.access.bucketID, srcObject, src.version, dst.bucketID, dstObject, CopyObjectOptions{
 		Meta:                     meta,
 		Replace:                  replace,
+		Tags:                     tags,
+		CopyTags:                 copyTags,
 		SourcePreconditions:      copySourcePreconditions(r.Header),
 		DestinationPreconditions: requestPreconditions(r.Header),
 		ObjectLock:               lock,
 	})
 	if err != nil {
-		return src.hideMissingSource(err, srcObject)
+		return src.access.hideMissingSource(err, srcObject)
 	}
 
 	if result.VersionID != "" {
@@ -346,11 +388,12 @@ func (s *s3) deleteObjects(w http.ResponseWriter, r *http.Request, access *bucke
 	log.Debug("delete objects")
 
 	var req DeleteRequest
-	if err := decodeXMLBody(r.Body, &req); err != nil {
+	if err := decodeDigestedXMLBody(r, true, &req); err != nil {
 		return err
 	}
 
-	if len(req.Objects) > MaxBucketKeys {
+	// S3 refuses a request naming no objects as it refuses one naming too many
+	if len(req.Objects) == 0 || len(req.Objects) > MaxBucketKeys {
 		return s3errs.ErrMalformedXML
 	}
 
@@ -372,7 +415,7 @@ func (s *s3) deleteObjects(w http.ResponseWriter, r *http.Request, access *bucke
 			// supplies to DeleteObject
 			extra = policyContext{"s3:if-match": {*obj.ETag}}
 		}
-		if err := access.assertVersionAllowed(deleteAction(version), obj.Key, version, extra); err != nil {
+		if err := access.assertVersionAllowed(deleteAction(version), obj.Key, version, nil, extra); err != nil {
 			errResult := ErrorResult{Key: obj.Key, Code: s3errs.ErrorCode(err), Message: err.Error()}
 			if version.Specified {
 				errResult.VersionID = FormatVersion(version.ID)
@@ -419,16 +462,31 @@ func (s *s3) serveObject(w http.ResponseWriter, r *http.Request, access *bucketA
 		log.Debug("get object")
 	}
 
-	partNumber, err := parsePartNumber(r.URL.Query().Get("partNumber"))
+	query := r.URL.Query()
+	partNumber, err := parsePartNumber(query.Get("partNumber"))
 	if err != nil {
 		return err
 	}
 
-	rnge, err := parseRangeHeader(r.Header.Get("Range"))
-	if err != nil {
-		return err
-	} else if rnge != nil && partNumber != nil {
+	rnge := parseRangeHeader(r.Header.Get("Range"))
+	if rnge != nil && partNumber != nil {
 		return s3errs.ErrInvalidRequest // can't combine range and partNumber
+	}
+
+	// authorize left a read conditioned on existing tags to be checked here,
+	// before the object is retrieved
+	action := readAction(version)
+	if access.usesExistingTags(action) {
+		// a missing version is reported by the retrieval below
+		if _, err := s.authorizeVersion(r, access, action, object, version, nil); err != nil && !isMissingOrDeleteMarker(err) {
+			return err
+		}
+	}
+
+	// the response headers a request may override are only overridden for a
+	// signed request
+	if access.caller == nil && hasResponseHeaderOverrides(query) {
+		return s3errs.ErrInvalidRequestAnonymousOverrides
 	}
 
 	// retrieve object (HEAD fetches metadata only)
@@ -449,6 +507,13 @@ func (s *s3) serveObject(w http.ResponseWriter, r *http.Request, access *bucketA
 		}
 	}()
 
+	// check the read against the existing tags of the version served, which
+	// may have changed since they were looked up above. A delete marker has
+	// none.
+	if err := access.assertObjectContextAllowed(action, object, existingTagPolicyContext(obj.Tags)); err != nil {
+		return err
+	}
+
 	// a delete marker has no data and cannot be retrieved with GET or HEAD.
 	if obj.IsDeleteMarker {
 		// a current delete marker proves the key once existed, so it is
@@ -463,7 +528,10 @@ func (s *s3) serveObject(w http.ResponseWriter, r *http.Request, access *bucketA
 
 	// write headers
 	setVersionHeaders(w, obj)
-	s.setLifecycleExpirationHeader(w, r, access, object, obj.Size, obj.LastModified)
+	s.setLifecycleExpirationHeader(w, r, access, object, obj.Size, obj.LastModified, obj.Tags)
+	if len(obj.Tags) > 0 && access.assertVersionAllowed(versionedAction(version, actionGetObjectTagging, actionGetObjectVersionTagging), object, version, obj.Tags, nil) == nil {
+		w.Header().Set(HeaderTaggingCount, strconv.Itoa(len(obj.Tags)))
+	}
 	obj.ObjectLock = access.visibleObjectLock(object, obj.ObjectLock)
 	if err := writeGetOrHeadObjectHeaders(obj, w, r); err != nil {
 		return err
@@ -583,7 +651,12 @@ func (s *s3) listObjectsV1(w http.ResponseWriter, r *http.Request, access *bucke
 	// parse arguments
 	q := r.URL.Query()
 	prefix := prefixFromQuery(q)
-	maxKeys, err := parseClampedInt(q.Get("max-keys"), DefaultMaxBucketKeys, 0, MaxBucketKeys)
+	maxKeys, err := parseClampedInt(q.Get("max-keys"), DefaultMaxBucketKeys, 0, MaxBucketKeys, s3errs.ErrInvalidArgumentMaxKeys)
+	if err != nil {
+		return err
+	}
+
+	encodeURL, err := urlEncodingFromQuery(q)
 	if err != nil {
 		return err
 	}
@@ -603,7 +676,7 @@ func (s *s3) listObjectsV1(w http.ResponseWriter, r *http.Request, access *bucke
 	setOwner(objects, access.owner)
 
 	// URL-escape object keys and common prefixes if requested
-	if r.FormValue("encoding-type") == "url" {
+	if encodeURL {
 		for i := range objects.Contents {
 			objects.Contents[i].Key = urlEscape(objects.Contents[i].Key)
 		}
@@ -624,8 +697,12 @@ func (s *s3) listObjectsV1(w http.ResponseWriter, r *http.Request, access *bucke
 			MaxKeys:        page.MaxKeys,
 			EncodingType:   q.Get("encoding-type"),
 		},
-		Marker:     q.Get("marker"),
-		NextMarker: objects.NextMarker,
+		Marker: q.Get("marker"),
+	}
+	// S3 only reports where to resume a listing that rolls keys up by a
+	// delimiter, and otherwise leaves the client to resume after the last key
+	if prefix.Delimiter != "" {
+		result.NextMarker = objects.NextMarker
 	}
 
 	return writeXMLResponse(w, http.StatusOK, result)
@@ -640,6 +717,10 @@ func (s *s3) listObjectsV2(w http.ResponseWriter, r *http.Request, access *bucke
 	q := r.URL.Query()
 	prefix := prefixFromQuery(q)
 	page, err := listObjectsPageFromQuery(q)
+	if err != nil {
+		return err
+	}
+	encodeURL, err := urlEncodingFromQuery(q)
 	if err != nil {
 		return err
 	}
@@ -658,7 +739,7 @@ func (s *s3) listObjectsV2(w http.ResponseWriter, r *http.Request, access *bucke
 	}
 
 	// URL-escape object keys and common prefixes if requested
-	if r.FormValue("encoding-type") == "url" {
+	if encodeURL {
 		for i := range objects.Contents {
 			objects.Contents[i].Key = urlEscape(objects.Contents[i].Key)
 		}
@@ -714,13 +795,16 @@ func (s *s3) listObjectVersions(w http.ResponseWriter, r *http.Request, access *
 	if err != nil {
 		return err
 	}
+	encodeURL, err := urlEncodingFromQuery(q)
+	if err != nil {
+		return err
+	}
 
 	versions, err := s.backend.ListObjectVersions(r.Context(), access.bucketID, prefix, page)
 	if err != nil {
 		return err
 	}
 
-	encodeURL := q.Get("encoding-type") == "url"
 	escape := func(s string) string {
 		if encodeURL {
 			return urlEscape(s)
@@ -903,12 +987,20 @@ func (s *s3) putObject(w http.ResponseWriter, r *http.Request, access *bucketAcc
 		return fmt.Errorf("a retention requires Content-MD5 or a checksum: %w", s3errs.ErrInvalidRequest)
 	}
 
+	tags, err := requestTags(r.Header)
+	if err != nil {
+		return err
+	} else if err := access.assertRequestTagsAllowed(object, tags); err != nil {
+		return err
+	}
+
 	res, err := s.backend.PutObject(r.Context(), access.bucketID, object, r.Body, PutObjectOptions{
 		ContentLength: r.ContentLength,
 		ContentMD5:    contentMD5,
 		ContentSHA256: contentSHA256,
 		Checksum:      checksum,
 		Meta:          meta,
+		Tags:          tags,
 		Preconditions: requestPreconditions(r.Header),
 		ObjectLock:    lock,
 	})
@@ -916,7 +1008,7 @@ func (s *s3) putObject(w http.ResponseWriter, r *http.Request, access *bucketAcc
 		return err
 	}
 
-	s.setLifecycleExpirationHeader(w, r, access, object, r.ContentLength, time.Now())
+	s.setLifecycleExpirationHeader(w, r, access, object, r.ContentLength, time.Now(), tags)
 	if res.VersionID != "" {
 		w.Header().Set("x-amz-version-id", res.VersionID)
 	}
@@ -936,6 +1028,12 @@ const (
 // Streaming trailers carry their checksum after the body instead and are
 // validated in the auth layer.
 func requestChecksum(headers http.Header) (*RequestChecksum, error) {
+	// S3 refuses a request naming the algorithm the SDK checksummed its body
+	// with that carries the checksum neither in a header nor in a trailer
+	if headers.Get("X-Amz-Sdk-Checksum-Algorithm") != "" && !declaresChecksum(headers) {
+		return nil, s3errs.ErrInvalidRequestSDKChecksumAlgorithm
+	}
+
 	var algorithm string
 	var size int
 	var count int
@@ -979,7 +1077,7 @@ func requestChecksum(headers http.Header) (*RequestChecksum, error) {
 // auth layer validates it after the body.
 func trailingChecksum(headers http.Header) *RequestChecksum {
 	for h := range strings.SplitSeq(headers.Get(auth.HeaderXAMZTrailer), ",") {
-		suffix, ok := strings.CutPrefix(textproto.CanonicalMIMEHeaderKey(strings.TrimSpace(h)), checksumPrefix)
+		suffix, ok := checksumSuffix(h)
 		if ok && auth.NewChecksumHash(suffix) != nil {
 			return &RequestChecksum{Algorithm: suffix}
 		}
@@ -1004,6 +1102,110 @@ func writeChecksumHeader(w http.ResponseWriter, checksum *RequestChecksum) {
 	}
 	writeChecksumValueHeader(w, checksum)
 	w.Header().Set(HeaderXAMZChecksumType, string(ChecksumTypeFullObject))
+}
+
+// checksumSuffix returns the algorithm suffix of an X-Amz-Checksum-* header
+// name, canonically formatted.
+func checksumSuffix(name string) (string, bool) {
+	return strings.CutPrefix(textproto.CanonicalMIMEHeaderKey(strings.TrimSpace(name)), checksumPrefix)
+}
+
+// s3ChecksumAlgorithms are the X-Amz-Checksum-* suffixes S3 accepts, including
+// those the backend cannot compute.
+var s3ChecksumAlgorithms = map[string]struct{}{
+	"Crc32": {}, "Crc32c": {}, "Crc64nvme": {}, "Md5": {}, "Sha1": {},
+	"Sha256": {}, "Sha512": {}, "Xxhash3": {}, "Xxhash64": {}, "Xxhash128": {},
+}
+
+// declaresChecksum reports whether the request carries a checksum of any S3
+// algorithm, in a header or in a trailer the auth layer reads.
+func declaresChecksum(headers http.Header) bool {
+	isChecksum := func(name string) bool {
+		suffix, ok := checksumSuffix(name)
+		if !ok {
+			return false
+		}
+		_, ok = s3ChecksumAlgorithms[suffix]
+		return ok
+	}
+	for name := range headers {
+		if isChecksum(name) {
+			return true
+		}
+	}
+	// only the trailer payload modes read a trailer
+	switch headers.Get(auth.HeaderXAMZContentSHA256) {
+	case auth.ContentStreamingUnsignedPayloadTrailer, auth.ContentStreamingAWS4HMACSHA256PayloadTrailer:
+		for name := range strings.SplitSeq(headers.Get(auth.HeaderXAMZTrailer), ",") {
+			if isChecksum(name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// decodeDigestedXMLBody reads an XML body with [readDigestedBody] and decodes
+// it into v.
+func decodeDigestedXMLBody(r *http.Request, required bool, v any) error {
+	body, err := readDigestedBody(r, required)
+	if err != nil {
+		return err
+	}
+	return decodeXMLBody(bytes.NewReader(body), v)
+}
+
+// readDigestedBody reads an XML body and checks every digest the request
+// carries. When required, the body has to carry Content-MD5 or a checksum, as
+// S3 requires of the configuration and batch requests it cannot afford to
+// apply from a corrupted body. A checksum the backend cannot compute is left
+// unverified, as in [requestChecksum].
+func readDigestedBody(r *http.Request, required bool) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxXMLBodySize+1))
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, s3errs.ErrIncompleteBody
+	} else if err != nil {
+		return nil, err
+	} else if len(body) > maxXMLBodySize {
+		return nil, s3errs.ErrMalformedXML
+	} else if r.ContentLength >= 0 && int64(len(body)) < r.ContentLength {
+		return nil, s3errs.ErrIncompleteBody
+	}
+
+	payloadHash, err := auth.Sha256HashFromRequest(r)
+	if err != nil {
+		return nil, err
+	} else if payloadHash != nil && sha256.Sum256(body) != *payloadHash {
+		return nil, s3errs.ErrBadDigest
+	}
+
+	checksum, err := requestChecksum(r.Header)
+	if err != nil {
+		return nil, err
+	}
+	declared := declaresChecksum(r.Header)
+
+	if value, ok := r.Header["Content-Md5"]; ok {
+		if len(value) != 1 {
+			return nil, s3errs.ErrInvalidDigest
+		}
+		digest, err := parseContentMD5(value[0])
+		if err != nil {
+			return nil, err
+		} else if md5.Sum(body) != *digest {
+			return nil, s3errs.ErrBadDigest
+		}
+	} else if required && !declared {
+		return nil, s3errs.ErrInvalidRequestMissingContentMD5
+	}
+	if checksum != nil {
+		h := checksum.NewHash()
+		h.Write(body)
+		if !bytes.Equal(h.Sum(nil), checksum.Sum) {
+			return nil, s3errs.ErrBadDigest
+		}
+	}
+	return body, nil
 }
 
 // objectLocation returns the URL an object was addressed by, which a response
@@ -1091,23 +1293,51 @@ func parseSource(source string) (bucket, object string, version VersionRequest, 
 	return srcBucket, srcObject, version, nil
 }
 
+// defaultObjectContentType is the Content-Type S3 serves an object stored
+// without one.
+const defaultObjectContentType = "binary/octet-stream"
+
+// responseHeaderOverrides maps the query parameters a signed GET or HEAD may set
+// to the response header each overrides.
+var responseHeaderOverrides = map[string]string{
+	"response-cache-control":       "Cache-Control",
+	"response-content-disposition": "Content-Disposition",
+	"response-content-encoding":    "Content-Encoding",
+	"response-content-language":    "Content-Language",
+	"response-content-type":        "Content-Type",
+	"response-expires":             "Expires",
+}
+
+// hasResponseHeaderOverrides reports whether the query overrides a response
+// header.
+func hasResponseHeaderOverrides(query url.Values) bool {
+	for param := range responseHeaderOverrides {
+		if query.Has(param) {
+			return true
+		}
+	}
+	return false
+}
+
+// applyResponseHeaderOverrides sets the response headers the query overrides.
+func applyResponseHeaderOverrides(h http.Header, query url.Values) {
+	for param, header := range responseHeaderOverrides {
+		if query.Has(param) {
+			h.Set(header, query.Get(param))
+		}
+	}
+}
+
 // objectMetadataHeaders are the header names stored with the object rather than
 // with the request that carried it. User defined metadata arrives under
 // metaPrefix instead.
 var objectMetadataHeaders = map[string]struct{}{
-	"Cache-Control":            {},
-	"Content-Disposition":      {},
-	"Content-Encoding":         {},
-	"Content-Language":         {},
-	"Content-Type":             {},
-	"Expires":                  {},
-	"X-Amz-Checksum-Crc32":     {},
-	"X-Amz-Checksum-Crc32c":    {},
-	"X-Amz-Checksum-Crc64nvme": {},
-	"X-Amz-Checksum-Md5":       {},
-	"X-Amz-Checksum-Sha1":      {},
-	"X-Amz-Checksum-Sha256":    {},
-	"X-Amz-Checksum-Sha512":    {},
+	"Cache-Control":       {},
+	"Content-Disposition": {},
+	"Content-Encoding":    {},
+	"Content-Language":    {},
+	"Content-Type":        {},
+	"Expires":             {},
 
 	// X-Amz-Website-Redirect-Location is an object header, but s3d does not
 	// implement static website hosting, so storing it would report a redirect
@@ -1126,11 +1356,11 @@ func isObjectMetadataHeader(name string) bool {
 }
 
 // isServedMetadataHeader reports whether the canonically formatted header name
-// is served back with the object. The checksum type is written by the backend
-// alongside the checksum it computed, so it is served without being storable
-// from a request.
+// is served back with the object. The X-Amz-Checksum-* family is written by the
+// backend alongside the checksum it computed, so it is served without being
+// storable from a request.
 func isServedMetadataHeader(name string) bool {
-	return isObjectMetadataHeader(name) || name == HeaderXAMZChecksumType
+	return isObjectMetadataHeader(name) || strings.HasPrefix(name, checksumPrefix)
 }
 
 // metadataHeaders extracts S3 metadata headers from the given HTTP headers.
@@ -1382,9 +1612,12 @@ func parseCopySourceRange(header string) (*CopySourceRange, error) {
 	return &rng, nil
 }
 
+// maxXMLBodySize bounds an XML request body, which is enough for any S3 one.
+const maxXMLBodySize = 1 << 20
+
 func decodeXMLBody(r io.Reader, v interface{}) error {
 	// limit reader to prevent attacks
-	limited := io.LimitReader(r, 1<<20) // 1 MiB should be enough for any S3 XML body
+	limited := io.LimitReader(r, maxXMLBodySize)
 	decoder := xml.NewDecoder(limited)
 	if err := decoder.Decode(&v); err != nil {
 		return s3errs.ErrMalformedXML
@@ -1392,8 +1625,21 @@ func decodeXMLBody(r io.Reader, v interface{}) error {
 	return nil
 }
 
+// urlEncodingFromQuery reports whether a listing asked for its keys to be URL
+// encoded. "url" is the only encoding S3 knows, and any other is refused.
+func urlEncodingFromQuery(query url.Values) (bool, error) {
+	switch query.Get("encoding-type") {
+	case "":
+		return false, nil
+	case "url":
+		return true, nil
+	default:
+		return false, s3errs.ErrInvalidArgumentEncodingType
+	}
+}
+
 func listObjectsPageFromQuery(query url.Values) (page ListObjectsPage, rerr error) {
-	maxKeys, err := parseClampedInt(query.Get("max-keys"), DefaultMaxBucketKeys, 0, MaxBucketKeys)
+	maxKeys, err := parseClampedInt(query.Get("max-keys"), DefaultMaxBucketKeys, 0, MaxBucketKeys, s3errs.ErrInvalidArgumentMaxKeys)
 	if err != nil {
 		return page, err
 	}
@@ -1423,7 +1669,7 @@ func listObjectsPageFromQuery(query url.Values) (page ListObjectsPage, rerr erro
 }
 
 func listObjectVersionsPageFromQuery(query url.Values) (page ListObjectVersionsPage, rerr error) {
-	maxKeys, err := parseClampedInt(query.Get("max-keys"), DefaultMaxBucketKeys, 0, MaxBucketKeys)
+	maxKeys, err := parseClampedInt(query.Get("max-keys"), DefaultMaxBucketKeys, 0, MaxBucketKeys, s3errs.ErrInvalidArgumentMaxKeysVersions)
 	if err != nil {
 		return page, err
 	}
@@ -1449,15 +1695,15 @@ func listObjectVersionsPageFromQuery(query url.Values) (page ListObjectVersionsP
 	return page, nil
 }
 
-func parseClampedInt(in string, defaultValue, minValue, maxValue int64) (int64, error) {
+func parseClampedInt(in string, defaultValue, minValue, maxValue int64, invalid s3errs.Error) (int64, error) {
 	var v int64
 	if in == "" {
 		v = defaultValue
 	} else {
 		var err error
 		v, err = strconv.ParseInt(in, 10, 0)
-		if err != nil {
-			return defaultValue, s3errs.ErrInvalidArgument
+		if err != nil || v < 0 {
+			return defaultValue, invalid
 		}
 	}
 
@@ -1470,70 +1716,59 @@ func parseClampedInt(in string, defaultValue, minValue, maxValue int64) (int64, 
 	return v, nil
 }
 
-// parseRangeHeader parses a single byte range from the Range header.
+// parseRangeHeader parses a single byte range from the Range header. A header
+// S3 cannot serve as one byte range, because it is malformed, names another
+// unit or asks for several ranges, is ignored and the whole object is served,
+// as RFC 9110 allows and S3 does. A well formed range the object cannot
+// satisfy is refused once the object's size is known.
 //
 // Amazon S3 doesn't support retrieving multiple ranges of data per GET request:
 // https://docs.aws.amazon.com/AmazonS3/latest/API/RESTObjectGET.html
-func parseRangeHeader(s string) (*ObjectRangeRequest, error) {
-	if s == "" {
-		return nil, nil
-	}
-
+func parseRangeHeader(s string) *ObjectRangeRequest {
 	const b = "bytes="
 	if !strings.HasPrefix(s, b) {
-		return nil, s3errs.ErrInvalidRange
+		return nil
 	}
 
-	ranges := strings.Split(s[len(b):], ",")
-	if len(ranges) > 1 {
-		return nil, s3errs.ErrInvalidRange
-	}
-
-	rnge := strings.TrimSpace(ranges[0])
-	if rnge == "" {
-		return nil, s3errs.ErrInvalidRange
-	}
-
+	rnge := strings.TrimSpace(s[len(b):])
 	i := strings.Index(rnge, "-")
-	if i < 0 {
-		return nil, s3errs.ErrInvalidRange
+	if i < 0 || strings.Contains(rnge, ",") {
+		return nil
 	}
 
 	var o ObjectRangeRequest
-
 	start, end := strings.TrimSpace(rnge[:i]), strings.TrimSpace(rnge[i+1:])
 	if start == "" {
+		suffix, err := strconv.ParseInt(end, 10, 64)
+		if err != nil || suffix < 0 {
+			return nil
+		}
 		o.FromEnd = true
-
-		i, err := strconv.ParseInt(end, 10, 64)
-		if err != nil {
-			return nil, s3errs.ErrInvalidRange
-		}
-		o.End = i
-	} else {
-		i, err := strconv.ParseInt(start, 10, 64)
-		if err != nil || i < 0 {
-			return nil, s3errs.ErrInvalidRange
-		}
-		o.Start = i
-		if end != "" {
-			i, err := strconv.ParseInt(end, 10, 64)
-			if err != nil || o.Start > i {
-				return nil, s3errs.ErrInvalidRange
-			}
-			o.End = i
-		} else {
-			o.End = -1
-		}
+		o.End = suffix
+		return &o
 	}
 
-	return &o, nil
+	first, err := strconv.ParseInt(start, 10, 64)
+	if err != nil || first < 0 {
+		return nil
+	}
+	o.Start = first
+	if end == "" {
+		o.End = -1
+		return &o
+	}
+	last, err := strconv.ParseInt(end, 10, 64)
+	if err != nil || last < first {
+		return nil
+	}
+	o.End = last
+	return &o
 }
 
 // setLifecycleExpirationHeader sets the x-amz-expiration response header when an
 // enabled lifecycle expiration rule applies to the object. It is best-effort:
 // any error fetching the configuration is swallowed so the request is unaffected.
-func (s *s3) setLifecycleExpirationHeader(w http.ResponseWriter, r *http.Request, access *bucketAccess, object string, size int64, lastModified time.Time) {
+func (s *s3) setLifecycleExpirationHeader(w http.ResponseWriter, r *http.Request, access *bucketAccess, object string, size int64, lastModified time.Time, tags TagSet) {
 	if err := access.assertBucketAllowed(actionGetLifecycleConfiguration); err != nil {
 		return
 	}
@@ -1541,7 +1776,7 @@ func (s *s3) setLifecycleExpirationHeader(w http.ResponseWriter, r *http.Request
 	if err != nil {
 		return
 	}
-	if v := config.ExpirationHeader(object, size, lastModified); v != "" {
+	if v := config.ExpirationHeader(object, size, lastModified, tags); v != "" {
 		w.Header().Set("x-amz-expiration", v)
 	}
 }
@@ -1560,6 +1795,15 @@ func checksumModeEnabled(r *http.Request) bool {
 // a HEAD and a GET request for a /bucket/object URL.
 func writeGetOrHeadObjectHeaders(obj *Object, w http.ResponseWriter, r *http.Request) error {
 	checksumRequested := checksumModeEnabled(r)
+	partRead := r.URL.Query().Get("partNumber") != ""
+
+	// a part read reports the part's digest, falling back to the object's only
+	// on a single part object, whose one part the object checksum covers in
+	// full. every other partial read reports no digest, since one would let the
+	// client check a slice against the whole object's checksum
+	singlePart := obj.PartsCount == nil || *obj.PartsCount <= 1
+	servePartChecksum := checksumRequested && partRead && obj.PartChecksum != nil
+	serveObjectChecksum := checksumRequested && !servePartChecksum && (obj.Range == nil || (partRead && singlePart))
 
 	for mk, mv := range obj.Metadata {
 		// stored keys are not guaranteed to be canonically formatted
@@ -1569,10 +1813,7 @@ func writeGetOrHeadObjectHeaders(obj *Object, w http.ResponseWriter, r *http.Req
 			continue
 		}
 
-		// checksum headers are served only to a client that asked for them,
-		// and never on a ranged response, which would let a client check a
-		// partial object against the full object checksum
-		if strings.HasPrefix(mk, checksumPrefix) && (!checksumRequested || obj.Range != nil) {
+		if strings.HasPrefix(mk, checksumPrefix) && !serveObjectChecksum {
 			continue
 		}
 
@@ -1581,6 +1822,15 @@ func writeGetOrHeadObjectHeaders(obj *Object, w http.ResponseWriter, r *http.Req
 			w.Header()[fmt.Sprintf("%s%s", metaPrefix, strings.ToLower(key))] = []string{mv}
 		} else {
 			w.Header().Set(mk, mv)
+		}
+	}
+
+	if servePartChecksum {
+		if checksum := ObjectChecksumFromMeta(obj.Metadata); checksum != nil {
+			w.Header().Set(checksum.Algorithm.Header(), base64.StdEncoding.EncodeToString(obj.PartChecksum))
+			if checksum.Type != "" {
+				w.Header().Set(HeaderXAMZChecksumType, string(checksum.Type))
+			}
 		}
 	}
 
@@ -1597,26 +1847,33 @@ func writeGetOrHeadObjectHeaders(obj *Object, w http.ResponseWriter, r *http.Req
 		return err
 	}
 
-	if r.URL.Query().Get("partNumber") != "" {
-		partsCount := int32(1) // a non-multipart object reads as a single part
-		if obj.PartsCount != nil {
-			partsCount = *obj.PartsCount
-		}
-		w.Header().Set("x-amz-mp-parts-count", fmt.Sprintf("%d", partsCount))
+	// only an object uploaded in parts reports how many it has
+	if partRead && obj.PartsCount != nil {
+		w.Header().Set("x-amz-mp-parts-count", fmt.Sprintf("%d", *obj.PartsCount))
 	}
+
+	// an object stored without a type is served as S3 serves it, rather than
+	// leaving the type to be sniffed from its content
+	if w.Header().Get("Content-Type") == "" {
+		w.Header().Set("Content-Type", defaultObjectContentType)
+	}
+	applyResponseHeaderOverrides(w.Header(), r.URL.Query())
 
 	writeObjectLockHeaders(w.Header(), obj.ObjectLock)
 
+	writeRangeHeaders(w, obj.Range, obj.Size)
+	return nil
+}
+
+func writeRangeHeaders(w http.ResponseWriter, r *ObjectRange, size int64) {
 	w.Header().Set("Accept-Ranges", "bytes")
-	if obj.Range != nil {
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", obj.Range.Start, obj.Range.Start+obj.Range.Length-1, obj.Size))
-		w.Header().Set("Content-Length", fmt.Sprintf("%d", obj.Range.Length))
+	if r != nil {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", r.Start, r.Start+r.Length-1, size))
+		w.Header().Set("Content-Length", strconv.FormatInt(r.Length, 10))
 		w.WriteHeader(http.StatusPartialContent)
 	} else {
-		w.Header().Set("Content-Length", fmt.Sprintf("%d", obj.Size))
+		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	}
-
-	return nil
 }
 
 // errTrackingReader is the interface returned by [newErrTrackingReader]: an

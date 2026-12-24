@@ -11,7 +11,7 @@ import (
 // the Sia objects referencing each slab. Object sizes are their full logical
 // size, not merely the bytes they occupy in a particular slab.
 func (s *Store) RepackSnapshot() (snapshot objects.RepackSnapshot, err error) {
-	err = s.transaction(func(tx *txn) error {
+	err = s.readTransaction(func(tx *txn) error {
 		snapshot = objects.RepackSnapshot{}
 
 		rows, err := tx.Query(`
@@ -129,7 +129,7 @@ func (s *Store) RepackSnapshot() (snapshot objects.RepackSnapshot, err error) {
 
 // SiaObject returns the sealed metadata for a Sia object by ID.
 func (s *Store) SiaObject(id types.Hash256) (result objects.SiaObject, err error) {
-	err = s.transaction(func(tx *txn) error {
+	err = s.readTransaction(func(tx *txn) error {
 		sealed, err := siaObject(tx, id)
 		if err != nil {
 			return err
